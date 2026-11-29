@@ -21,9 +21,7 @@ def make_context(*, policies=None, device_id=None, entry_id="test-entry"):
             "policies": policies,
             "label_simulations": dict.fromkeys(policies, False),
             "label_boundaries": dict.fromkeys(policies, True),
-            "approved_fingerprint": "previously-approved",
-            "dry_run": False,
-            "policy_ids": {key: f"label_{key}" for key in policies},
+                    "policy_ids": {key: f"label_{key}" for key in policies},
             "run_time": "06:30:00",
         },
         options={},
@@ -44,14 +42,13 @@ def make_context(*, policies=None, device_id=None, entry_id="test-entry"):
 
 
 @pytest.mark.asyncio
-async def test_device_menu_removal_removes_only_selected_policy_and_revokes_approval():
+async def test_device_menu_removal_removes_only_selected_policy_and_preserves_simulation():
     hass, entry, device, manager = make_context()
     assert await async_remove_config_entry_device(hass, entry, device)
     updated = hass.config_entries.async_update_entry.call_args.kwargs["options"]
     assert updated["policies"] == {"long": 365}
-    assert updated["dry_run"] is False
-    assert updated["approved_fingerprint"] == ""
     assert updated["label_simulations"] == {"long": False}
+    assert "label_approvals" not in updated
     assert updated["label_boundaries"] == {"long": True}
     assert updated["policy_ids"] == {"long": "label_long"}
     manager._audit.assert_awaited_once_with("purge_device_removed", label_id="short")

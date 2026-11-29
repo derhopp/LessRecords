@@ -5,7 +5,7 @@
     "step": {
       "user": {
         "title": "Schedule and audit log",
-        "description": "LessRecords starts in simulation mode and never deletes data during setup. Choose a daily local time away from Recorder's nightly maintenance (around 04:12). Keep Recorder auto_purge enabled and set its purge_keep_days to at least your longest label retention.",
+        "description": "New purge devices start with Simulation ON. Turning Simulation OFF on a device causes irreversible deletion of matching Recorder history at the next scheduled run, with no additional confirmation. Verify your labels, retention periods and a restorable backup. Recorder's global auto-purge remains active independently.",
         "data": {
           "run_time": "Daily purge time (Home Assistant local time)",
           "audit_log": "Write to a dedicated rotating audit log (recommended)"
@@ -13,18 +13,11 @@
       },
       "label": {
         "title": "Add a label retention policy",
-        "description": "Select a label applied directly to entities and a retention period in whole days (1–3650). Add further labels as needed. If several labels match, the longest retention wins.",
+        "description": "Select a directly assigned entity label and 1–3650 whole retention days. New devices always start with Simulation ON. For overlapping labels, the longest retention wins and any simulated label protects the shared entity.",
         "data": {
           "label": "Entity label",
           "keep_days": "Retain detailed states (days)",
           "add_another": "Add another label"
-        }
-      },
-      "warning": {
-        "title": "Review data-loss and Recorder warnings",
-        "description": "**Important:** Recorder purging is irreversible. Make a verified backup first. Home Assistant's independent global purge still affects all entities, including those without LessRecords labels. Long-term statistics are outside LessRecords scope. Neither simulation nor the Recorder purge action guarantees immediate disk space recovery. The initial installation always runs in simulation mode; destructive purging requires a second preview and explicit activation in integration options.",
-        "data": {
-          "acknowledge": "I have read and understood these warnings"
         }
       }
     },
@@ -32,8 +25,7 @@
       "invalid_time": "Enter a valid local time.",
       "invalid_retention": "Retention must be a whole number of days between 1 and 3650.",
       "duplicate_label": "This label already has a retention policy.",
-      "unknown_label": "The selected label does not exist.",
-      "acknowledgement_required": "You must explicitly acknowledge the warnings."
+      "unknown_label": "The selected label does not exist."
     },
     "abort": {
       "single_instance_allowed": "Only one LessRecords configuration is supported."
@@ -43,25 +35,17 @@
     "step": {
       "init": {
         "title": "Add purge rule",
-        "description": "Choose a new label and its retention. All existing settings are managed on the devices.",
+        "description": "Add a new purge device. Simulation starts ON. Turning it OFF later permanently deletes matching history at the next scheduled run. There is no additional approval step.",
         "data": {
           "label": "New label",
           "keep_days": "Retention (days)"
-        }
-      },
-      "confirm": {
-        "title": "Confirm new purge rule",
-        "description": "Create the new purge device for **{label}**, retaining **{days} days**? Simulation defaults **ON**. Because the scope changes, every live-mode purge device needs fresh approval using its own approval button.",
-        "data": {
-          "acknowledge": "I confirm the new rule"
         }
       }
     },
     "error": {
       "invalid_retention": "Retention must be a whole number from 1 to 3650 days.",
       "duplicate_label": "This label already has a purge device.",
-      "unknown_label": "The label does not exist.",
-      "acknowledgement_required": "Please confirm."
+      "unknown_label": "The label does not exist."
     },
     "abort": {
       "invalid_policies": "Existing policies are invalid.",
@@ -115,11 +99,6 @@
     "time": {
       "daily_purge_time": {
         "name": "Daily purge time"
-      }
-    },
-    "button": {
-      "approve_purge": {
-        "name": "Approve live purge"
       }
     }
   }

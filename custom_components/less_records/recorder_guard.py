@@ -6,7 +6,7 @@ from typing import Any, Mapping
 
 from homeassistant.helpers.recorder import DATA_INSTANCE
 
-from .policy import PolicyError, PurgePlan, validate_policies
+from .policy import PolicyError, validate_policies
 
 
 def check_recorder(hass: Any, policies: Mapping[str, int]) -> Any:
@@ -42,13 +42,3 @@ def check_recorder(hass: Any, policies: Mapping[str, int]) -> Any:
         raise PolicyError("Recorder purge_entities service is unavailable")
     return instance
 
-
-def check_approval(plan: PurgePlan, dry_run: bool, approved_fingerprint: str) -> None:
-    """Require an exact reviewed entity/policy scope before live operations."""
-    if dry_run:
-        return
-    if not approved_fingerprint or approved_fingerprint != plan.fingerprint:
-        raise PolicyError(
-            "The target scope changed after approval; switch to simulation "
-            "and review the current scope before re-activating"
-        )

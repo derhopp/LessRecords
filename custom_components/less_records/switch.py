@@ -27,7 +27,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
 
 
 class SimulationSwitch(LabelPolicyEntity, SwitchEntity):
-    """On = dry run, Off = real deletion, subject to live approval."""
+    """ON = simulate, OFF = submit irreversible Recorder purges."""
 
     _attr_icon = "mdi:flask-outline"
 
@@ -44,9 +44,9 @@ class SimulationSwitch(LabelPolicyEntity, SwitchEntity):
         german = self.hass.config.language.startswith("de")
         return {
             "warning": (
-                "Aus: Löschen erst nach Gerätefreigabe. Backup prüfen."
+                "AUS: Ältere Daten werden endgültig gelöscht. Backup prüfen."
                 if german
-                else "OFF: approve on this device first. Verify backup."
+                else "OFF: old history will be permanently deleted. Back up first."
             )
         }
 
@@ -58,11 +58,7 @@ class SimulationSwitch(LabelPolicyEntity, SwitchEntity):
 
 
 class BoundarySwitch(LabelPolicyEntity, SwitchEntity):
-    """Opt into experimental historical anchor-state preservation.
-
-    Changing this option always revokes all live approvals, so a warning and
-    separate scope confirmation is required before any real Recorder writes.
-    """
+    """Opt into experimental historical anchor-state preservation."""
 
     _attr_icon = "mdi:chart-timeline-variant"
 

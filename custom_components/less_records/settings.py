@@ -9,9 +9,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import label_registry as lr
 
 from .const import (
-    CONF_APPROVED_FINGERPRINT,
     CONF_LABEL_BOUNDARIES,
-    CONF_LABEL_APPROVALS,
     CONF_LABEL_SIMULATIONS,
     CONF_POLICIES,
     CONF_POLICY_IDS,
@@ -36,16 +34,15 @@ def boundary_enabled(settings: Mapping[str, Any], label_id: str) -> bool:
     return settings.get(CONF_LABEL_BOUNDARIES, {}).get(label_id) is True
 
 
-def reset_approval(settings: dict[str, Any]) -> dict[str, Any]:
-    """Invalidate destructive approval, never reset per-device simulation."""
+def reconcile_simulations(settings: dict[str, Any]) -> dict[str, Any]:
+    """Retain every existing device's mode; default new devices to simulation."""
     policies = validate_policies(settings[CONF_POLICIES])
     previous = settings.get(CONF_LABEL_SIMULATIONS, {})
     settings[CONF_LABEL_SIMULATIONS] = {
         label: bool(previous.get(label, True)) for label in policies
     }
-    settings[CONF_APPROVED_FINGERPRINT] = ""
-    settings[CONF_LABEL_APPROVALS] = {}
     return settings
+
 
 async def async_update_policy(
     hass: Any,
@@ -56,7 +53,7 @@ async def async_update_policy(
     new_label_id: str | None = None,
     boundary: bool | None = None,
 ) -> None:
-    """Change one policy, preserving other policies and revoking destructive approval."""
+    """Change a label policy while preserving all existing simulation modes."""
     settings = get_settings(entry)
     policies = validate_policies(settings[CONF_POLICIES])
     if label_id not in policies:
@@ -98,15 +95,15 @@ async def async_update_policy(
     selected_mode = previous_modes.pop(label_id, True)
     previous_modes[target] = selected_mode
     new_settings[CONF_LABEL_SIMULATIONS] = previous_modes
-    reset_approval(new_settings)
+    reconcile_simulations(new_settings)
     hass.config_entries.async_update_entry(entry, options=new_settings)
 
 
 async def async_set_simulation(hass: Any, entry: Any, label_id: str, enabled: bool) -> None:
-    """Persist a device mode independently of global scope approval.
+    """Persist the user's explicit per-device simulation setting.
 
-    The manager rejects any live purge unless the current scope has been
-    explicitly approved; a switch OFF alone can never bypass that check.
+    ON means no deletion. OFF means the next scheduled run performs a real
+    purge for matching entities; no secondary approval is required.
     """
     settings = get_settings(entry)
     if label_id not in validate_policies(settings[CONF_POLICIES]):

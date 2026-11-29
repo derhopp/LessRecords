@@ -1,4 +1,4 @@
-"""English/German UI setup and safely reviewed options for LessRecords."""
+"""English/German setup and device-first label retention configuration."""
 
 from __future__ import annotations
 
@@ -10,10 +10,8 @@ from homeassistant import config_entries
 from homeassistant.helpers import label_registry as lr, selector
 
 from .const import (
-    CONF_APPROVED_FINGERPRINT,
     CONF_AUDIT_LOG,
     CONF_LABEL_BOUNDARIES,
-    CONF_LABEL_APPROVALS,
     CONF_LABEL_SIMULATIONS,
     CONF_POLICIES,
     CONF_RUN_TIME,
@@ -28,7 +26,6 @@ from .policy import PolicyError, validate_policies
 CONF_LABEL = "label"
 CONF_KEEP_DAYS = "keep_days"
 CONF_ADD_ANOTHER = "add_another"
-CONF_ACKNOWLEDGE = "acknowledge"
 
 _LABEL_SCHEMA = vol.Schema(
     {
@@ -44,8 +41,6 @@ _LABEL_SCHEMA = vol.Schema(
         vol.Required(CONF_ADD_ANOTHER, default=False): bool,
     }
 )
-
-_ACK_SCHEMA = vol.Schema({vol.Required(CONF_ACKNOWLEDGE, default=False): bool})
 
 
 def _parse_retention(value: Any) -> int:
@@ -113,38 +108,24 @@ class LessRecordsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self._policies[label_id] = days
                     if user_input[CONF_ADD_ANOTHER]:
                         return await self.async_step_label()
-                    return await self.async_step_warning()
+                    return self._finish_setup()
             except (KeyError, PolicyError, TypeError, ValueError):
                 errors["base"] = "invalid_retention"
         return self.async_show_form(
             step_id="label", data_schema=_LABEL_SCHEMA, errors=errors
         )
 
-    async def async_step_warning(self, user_input: dict | None = None):
-        """Require acknowledgement even though initial setup is dry-run."""
-        errors = {}
-        if user_input is not None:
-            if not user_input.get(CONF_ACKNOWLEDGE, False):
-                errors["base"] = "acknowledgement_required"
-            else:
-                try:
-                    validate_policies(self._policies)
-                except PolicyError:
-                    errors["base"] = "invalid_retention"
-                else:
-                    return self.async_create_entry(
-                        title="LessRecords",
-                        data={
-                            **self._settings,
-                            CONF_POLICIES: self._policies,
-                            CONF_LABEL_SIMULATIONS: dict.fromkeys(self._policies, True),
-                            CONF_LABEL_BOUNDARIES: dict.fromkeys(self._policies, False),
-                            CONF_APPROVED_FINGERPRINT: "",
-                            CONF_LABEL_APPROVALS: {},
-                        },
-                    )
-        return self.async_show_form(
-            step_id="warning", data_schema=_ACK_SCHEMA, errors=errors
+    def _finish_setup(self):
+        """Create policies with simulation ON; no secondary consent gate."""
+        validate_policies(self._policies)
+        return self.async_create_entry(
+            title="LessRecords",
+            data={
+                **self._settings,
+                CONF_POLICIES: dict(self._policies),
+                CONF_LABEL_SIMULATIONS: dict.fromkeys(self._policies, True),
+                CONF_LABEL_BOUNDARIES: dict.fromkeys(self._policies, False),
+            },
         )
 
     @staticmethod
@@ -194,7 +175,7 @@ class LessRecordsOptionsFlow(config_entries.OptionsFlow):
                     self._source_policies = current
                     self._new_label_id = label
                     self._new_days = days
-                    return await self.async_step_confirm()
+                    return self._create_policy()
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
@@ -215,8 +196,8 @@ class LessRecordsOptionsFlow(config_entries.OptionsFlow):
             errors=errors,
         )
 
-    async def async_step_confirm(self, user_input: dict | None = None):
-        """Require explicit acknowledgement before expanding the purge scope."""
+    def _create_policy(self):
+        """Add one new rule; only that device defaults to simulation ON."""
         label = self._new_label_id
         days = self._new_days
         if label is None or days is None or self._source_policies is None:
@@ -229,39 +210,19 @@ class LessRecordsOptionsFlow(config_entries.OptionsFlow):
                 return self.async_abort(reason="policies_changed")
         except (KeyError, TypeError, PolicyError):
             return self.async_abort(reason="policies_changed")
-
-        errors = {}
-        if user_input is not None:
-            if user_input.get(CONF_ACKNOWLEDGE) is not True:
-                errors["base"] = "acknowledgement_required"
-            else:
-                settings = get_settings(self._entry)
-                policies = dict(self._source_policies)
-                policies[label] = days
-                simulations = dict(settings.get(CONF_LABEL_SIMULATIONS, {}))
-                simulations[label] = True
-                boundaries = dict(settings.get(CONF_LABEL_BOUNDARIES, {}))
-                boundaries[label] = False
-                return self.async_create_entry(
-                    title="",
-                    data={
-                        **settings,
-                        CONF_POLICIES: policies,
-                        CONF_LABEL_SIMULATIONS: simulations,
-                        CONF_LABEL_BOUNDARIES: boundaries,
-                        # Scope changed: every live device must be
-                        # explicitly re-approved on its own device.
-                        CONF_LABEL_APPROVALS: {},
-                        CONF_APPROVED_FINGERPRINT: "",
-                    },
-                )
-        name = lr.async_get(self.hass).labels[label].name
-        return self.async_show_form(
-            step_id="confirm",
-            data_schema=_ACK_SCHEMA,
-            errors=errors,
-            description_placeholders={
-                "label": name,
-                "days": str(days),
+        settings = get_settings(self._entry)
+        policies = dict(self._source_policies)
+        policies[label] = days
+        simulations = dict(settings.get(CONF_LABEL_SIMULATIONS, {}))
+        simulations[label] = True
+        boundaries = dict(settings.get(CONF_LABEL_BOUNDARIES, {}))
+        boundaries[label] = False
+        return self.async_create_entry(
+            title="",
+            data={
+                **settings,
+                CONF_POLICIES: policies,
+                CONF_LABEL_SIMULATIONS: simulations,
+                CONF_LABEL_BOUNDARIES: boundaries,
             },
         )

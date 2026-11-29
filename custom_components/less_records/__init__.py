@@ -6,7 +6,7 @@ import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from .const import (
     CONF_LABEL_BOUNDARIES,
@@ -16,7 +16,7 @@ from .const import (
     PLATFORMS,
 )
 from .manager import LessRecordsManager, get_settings, normalize_run_time
-from .settings import reset_approval, stable_id
+from .settings import reconcile_simulations, stable_id
 from .migration import async_migrate_legacy_entity_ids
 from .policy import PolicyError, validate_policies
 
@@ -52,6 +52,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Rename only uncustomized label-only IDs before platforms are loaded.
     # Custom user names/IDs and integration unique IDs are never changed.
     async_migrate_legacy_entity_ids(hass, entry)
+
+    # Remove obsolete approval buttons from the entity registry; these are
+    # no longer part of the device UI or used for deletion authorization.
+    registry = er.async_get(hass)
+    for label_id in settings[CONF_POLICIES]:
+        unique_id = (
+            f"{entry.entry_id}_{stable_id(settings, label_id)}_approve_purge"
+        )
+        old_entity_id = registry.async_get_entity_id("button", DOMAIN, unique_id)
+        if old_entity_id is not None:
+            registry.async_remove(old_entity_id)
 
     manager = LessRecordsManager(hass, entry)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = manager
@@ -127,7 +138,7 @@ async def async_remove_config_entry_device(
             if key in remaining
         },
     }
-    reset_approval(new_settings)
+    reconcile_simulations(new_settings)
 
     manager = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if manager is not None:

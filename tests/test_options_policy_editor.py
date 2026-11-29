@@ -1,6 +1,4 @@
-"""The integration gear is exclusively an add-purge-device wizard."""
-
-from __future__ import annotations
+"""Integration gear contains only the add-purge-device form, no approval."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -19,8 +17,6 @@ def editor(hass):
             "audit_log": True,
             "label_simulations": {"heat": False, "power": True},
             "label_boundaries": {"heat": False, "power": False},
-            "label_approvals": {"heat": "old-approval"},
-            "approved_fingerprint": "old-approval",
         },
         options={},
     )
@@ -41,7 +37,7 @@ def editor(hass):
 
 
 @pytest.mark.asyncio
-async def test_gear_opens_add_form_directly_without_redundant_menu(editor):
+async def test_gear_opens_only_add_form(editor):
     flow, _ = editor
     form = await flow.async_step_init()
     assert form["type"] == "form"
@@ -49,20 +45,14 @@ async def test_gear_opens_add_form_directly_without_redundant_menu(editor):
     assert {key.schema for key in form["data_schema"].schema} == {
         "label", "keep_days"
     }
-    assert not hasattr(flow, "async_step_settings")
+    assert not hasattr(flow, "async_step_confirm")
     assert not hasattr(flow, "async_step_activate")
-    assert not hasattr(flow, "async_step_remove_policy")
 
 
 @pytest.mark.asyncio
-async def test_add_only_keeps_existing_modes_and_defaults_new_device_to_simulation(editor):
+async def test_add_is_immediate_and_new_simulation_defaults_on(editor):
     flow, entry = editor
-    step = await flow.async_step_init({"label": "added", "keep_days": 14})
-    assert step["step_id"] == "confirm"
-    assert step["description_placeholders"] == {
-        "label": "Added", "days": "14"
-    }
-    result = await flow.async_step_confirm({"acknowledge": True})
+    result = await flow.async_step_init({"label": "added", "keep_days": 14})
     assert result["type"] == "create_entry"
     cfg = result["data"]
     assert cfg["policies"] == {"heat": 7, "power": 90, "added": 14}
@@ -70,48 +60,28 @@ async def test_add_only_keeps_existing_modes_and_defaults_new_device_to_simulati
         "heat": False, "power": True, "added": True
     }
     assert cfg["label_boundaries"]["added"] is False
-    assert cfg["label_approvals"] == {}
-    assert cfg["approved_fingerprint"] == ""
     assert cfg["run_time"] == entry.data["run_time"]
     assert cfg["audit_log"] is True
+    assert "approved_fingerprint" not in cfg
+    assert "label_approvals" not in cfg
 
 
 @pytest.mark.asyncio
-async def test_cannot_add_duplicate_label(editor):
+async def test_duplicate_label_rejected(editor):
     flow, _ = editor
-    step = await flow.async_step_init({"label": "heat", "keep_days": 20})
-    assert step["type"] == "form"
-    assert step["errors"]["label"] == "duplicate_label"
+    result = await flow.async_step_init({"label": "heat", "keep_days": 20})
+    assert result["errors"]["label"] == "duplicate_label"
 
 
 @pytest.mark.asyncio
-async def test_cannot_add_unknown_label(editor):
+async def test_unknown_label_rejected(editor):
     flow, _ = editor
-    step = await flow.async_step_init({"label": "missing", "keep_days": 20})
-    assert step["errors"]["label"] == "unknown_label"
+    result = await flow.async_step_init({"label": "missing", "keep_days": 20})
+    assert result["errors"]["label"] == "unknown_label"
 
 
 @pytest.mark.asyncio
-async def test_invalid_retention_is_rejected(editor):
+async def test_invalid_retention_rejected(editor):
     flow, _ = editor
-    step = await flow.async_step_init({"label": "added", "keep_days": 1.5})
-    assert step["errors"]["keep_days"] == "invalid_retention"
-
-
-@pytest.mark.asyncio
-async def test_confirmation_must_be_explicit(editor):
-    flow, _ = editor
-    await flow.async_step_init({"label": "added", "keep_days": 20})
-    result = await flow.async_step_confirm({"acknowledge": False})
-    assert result["type"] == "form"
-    assert result["errors"]["base"] == "acknowledgement_required"
-
-
-@pytest.mark.asyncio
-async def test_changed_existing_policy_blocks_stale_add(editor):
-    flow, entry = editor
-    await flow.async_step_init({"label": "added", "keep_days": 14})
-    entry.options = {"policies": {"heat": 14, "power": 90}}
-    result = await flow.async_step_confirm({"acknowledge": True})
-    assert result["type"] == "abort"
-    assert result["reason"] == "policies_changed"
+    result = await flow.async_step_init({"label": "added", "keep_days": 1.5})
+    assert result["errors"]["keep_days"] == "invalid_retention"

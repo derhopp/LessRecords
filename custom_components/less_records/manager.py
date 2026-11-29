@@ -19,7 +19,6 @@ from .boundary import queue_boundary_purge
 from .const import (
     AUDIT_FILENAME,
     BATCH_SIZE,
-    CONF_LABEL_APPROVALS,
     CONF_AUDIT_LOG,
     CONF_POLICIES,
     CONF_RUN_TIME,
@@ -29,7 +28,7 @@ from .const import (
     STATE_STORE_VERSION,
 )
 from .policy import PolicyError, PurgePlan, build_plan, validate_policies
-from .recorder_guard import check_approval, check_recorder
+from .recorder_guard import check_recorder
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,8 +88,6 @@ class LessRecordsManager:
         self._unsubscribe: Any = None
         self._lock = asyncio.Lock()
         self._last_run_date: date | None = None
-        self.pending_approvals: dict[str, tuple[str, float]] = {}
-        self.approval_lock = asyncio.Lock()
         self._store: Store = Store(hass, STATE_STORE_VERSION, f"{DOMAIN}.{entry.entry_id}")
         self.status: dict[str, dict[str, str | None]] = {}
         self.last_audit: dict[str, Any] = {}
@@ -228,44 +225,50 @@ class LessRecordsManager:
                         )
 
                         if not simulation:
-                            # Approval is per purge device. Never authorize a
-                            # different label just because one was approved.
-                            current_settings = get_settings(self.entry)
+                            # Re-evaluate the *current* registry/policy before
+                            # submitting a destructive Recorder request, but
+                            # never require an additional user approval.
                             try:
+                                current_settings = get_settings(self.entry)
                                 fresh = preflight(self.hass, current_settings)
-                                approvals = current_settings.get(CONF_LABEL_APPROVALS, {})
-                                if not isinstance(approvals, dict):
-                                    raise PolicyError("Invalid per-label approval state")
-                                for label in affected_labels:
-                                    check_approval(
-                                        fresh, False, approvals.get(label, "")
-                                    )
-                                if fresh.fingerprint != plan.fingerprint:
-                                    raise PolicyError("Scope changed during the run")
+                                current_policies = validate_policies(
+                                    current_settings[CONF_POLICIES]
+                                )
                                 if any(
                                     is_simulation(current_settings, label)
                                     for label in affected_labels
                                 ):
-                                    raise PolicyError("Simulation mode changed during the run")
+                                    # A user switched a matching label back to
+                                    # simulation while this run was in progress.
+                                    await self._audit(
+                                        "simulated",
+                                        labels=affected_labels,
+                                        entities=batch,
+                                        keep_days=days,
+                                        reason="Simulation switched on during run",
+                                    )
+                                    continue
                                 for entity_id, matches in batch_items:
                                     if (
                                         entity_id not in fresh.by_retention.get(days, ())
                                         or self._matching_label_ids(
-                                            entity_id, policies
+                                            entity_id, current_policies
                                         ) != set(matches)
                                     ):
-                                        raise PolicyError("Target labels changed during the run")
+                                        raise PolicyError(
+                                            "Target label assignment changed during run"
+                                        )
                             except (KeyError, PolicyError, TypeError) as err:
-                                _LOGGER.error("LessRecords blocked device batch: %s", err)
+                                _LOGGER.warning(
+                                    "LessRecords skipped stale batch: %s", err
+                                )
                                 await self._audit(
-                                    "blocked",
+                                    "skipped_stale_targets",
                                     reason=str(err),
                                     labels=affected_labels,
                                     entities=batch,
                                     keep_days=days,
                                 )
-                                # Other labels can still simulate or purge
-                                # within their own approved scope.
                                 continue
 
                         context = {
@@ -282,9 +285,10 @@ class LessRecordsManager:
                                 **context,
                             )
                         except OSError:
-                            _LOGGER.exception("Audit unwritable: purge blocked")
-                            await self._persist()
-                            return
+                            _LOGGER.exception(
+                                "Audit file is unwritable; Recorder request will "
+                                "proceed as explicitly configured by the user"
+                            )
                         if simulation:
                             continue
 
@@ -304,7 +308,10 @@ class LessRecordsManager:
                                 )
                         except Exception:
                             _LOGGER.exception("LessRecords Recorder submission failed")
-                            await self._audit("request_failed", **context)
+                            try:
+                                await self._audit("request_failed", **context)
+                            except OSError:
+                                _LOGGER.exception("Unable to write failure audit")
                             await self._persist()
                             return
 

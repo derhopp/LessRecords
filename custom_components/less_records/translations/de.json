@@ -5,7 +5,7 @@
     "step": {
       "user": {
         "title": "Zeitplan und Protokollierung",
-        "description": "LessRecords startet immer im Simulationsmodus und löscht bei der Einrichtung keine Daten. Wähle eine tägliche Uhrzeit außerhalb der nächtlichen Recorder-Wartung (ungefähr 04:12 Uhr). Lass das globale auto_purge aktiviert und setze purge_keep_days mindestens auf die längste Label-Aufbewahrungszeit.",
+        "description": "Jedes neue Purge-Gerät startet mit Simulation AN. Sobald du den Schalter am Gerät auf AUS setzt, werden beim nächsten geplanten Lauf passende Recorder-Zustände unwiderruflich gelöscht – ohne zusätzliche Freigabe. Prüfe deine Labels, Aufbewahrungszeiten und ein wiederherstellbares Backup. Das globale Recorder-Auto-Purge bleibt unabhängig aktiv.",
         "data": {
           "run_time": "Tägliche Purge-Uhrzeit (lokale HA-Zeit)",
           "audit_log": "Separates rotierendes Audit-Log schreiben (empfohlen)"
@@ -13,18 +13,11 @@
       },
       "label": {
         "title": "Aufbewahrungsregel für Label hinzufügen",
-        "description": "Wähle ein direkt an Entitäten zugewiesenes Label und eine Aufbewahrungszeit in ganzen Tagen (1–3650). Du kannst beliebig viele weitere Labels hinzufügen. Bei mehreren passenden Labels gilt immer die längste Aufbewahrungszeit.",
+        "description": "Wähle ein direkt vergebenes Entitäten-Label und eine Aufbewahrung von 1–3650 ganzen Tagen. Neue Geräte starten immer mit Simulation AN. Bei überlappenden Labels gilt die längste Aufbewahrung; ein simulierendes Label schützt die gemeinsame Entität.",
         "data": {
           "label": "Entitäten-Label",
           "keep_days": "Detaillierte Zustände aufbewahren (Tage)",
           "add_another": "Weiteres Label hinzufügen"
-        }
-      },
-      "warning": {
-        "title": "Warnungen zu Datenverlust und Recorder",
-        "description": "**Wichtig:** Das Löschen von Recorder-Daten ist unumkehrbar. Erstelle zuvor ein geprüftes Backup. Das globale Auto-Purge von Home Assistant gilt unabhängig weiter – auch für Entitäten ohne LessRecords-Label. Langzeitstatistiken gehören nicht zum Umfang von LessRecords. Weder eine Simulation noch ein Recorder-Purge garantieren eine sofortige Verkleinerung der Datenbankdatei. Die erste Einrichtung startet immer im Simulationsmodus. Für echte Löschungen sind eine erneute Vorschau und ausdrückliche Aktivierung in den Optionen erforderlich.",
-        "data": {
-          "acknowledge": "Ich habe die Warnungen gelesen und verstanden"
         }
       }
     },
@@ -32,8 +25,7 @@
       "invalid_time": "Bitte eine gültige lokale Uhrzeit eingeben.",
       "invalid_retention": "Die Aufbewahrung muss eine ganze Zahl von 1 bis 3650 Tagen sein.",
       "duplicate_label": "Für dieses Label existiert bereits eine Regel.",
-      "unknown_label": "Das ausgewählte Label existiert nicht.",
-      "acknowledgement_required": "Die Warnungen müssen ausdrücklich bestätigt werden."
+      "unknown_label": "Das ausgewählte Label existiert nicht."
     },
     "abort": {
       "single_instance_allowed": "Es wird nur eine LessRecords-Konfiguration unterstützt."
@@ -43,25 +35,17 @@
     "step": {
       "init": {
         "title": "Purge-Regel hinzufügen",
-        "description": "Neues Label auswählen und eine Aufbewahrungszeit festlegen. Andere Einstellungen werden direkt an den Geräten vorgenommen.",
+        "description": "Neues Purge-Gerät hinzufügen. Simulation ist beim neuen Gerät zunächst AN. Wird sie später ausgeschaltet, werden passende Zustände beim nächsten Lauf unwiderruflich gelöscht. Kein weiterer Freigabeschritt.",
         "data": {
           "label": "Neues Label",
           "keep_days": "Aufbewahrung (Tage)"
-        }
-      },
-      "confirm": {
-        "title": "Neue Purge-Regel bestätigen",
-        "description": "Neues Gerät für **{label}** mit **{days} Tagen** Aufbewahrung anlegen? Simulation ist standardmäßig **an**. Der geänderte Umfang erfordert eine neue Freigabe auf jedem Purge-Gerät, das echte Löschungen ausführen soll.",
-        "data": {
-          "acknowledge": "Ich bestätige die neue Regel"
         }
       }
     },
     "error": {
       "invalid_retention": "Aufbewahrung muss eine ganze Zahl von 1–3650 Tagen sein.",
       "duplicate_label": "Für das Label gibt es bereits ein Purge-Gerät.",
-      "unknown_label": "Das Label existiert nicht.",
-      "acknowledgement_required": "Bitte bestätigen."
+      "unknown_label": "Das Label existiert nicht."
     },
     "abort": {
       "invalid_policies": "Ungültige vorhandene Regeln.",
@@ -115,11 +99,6 @@
     "time": {
       "daily_purge_time": {
         "name": "Tägliche Purge-Uhrzeit"
-      }
-    },
-    "button": {
-      "approve_purge": {
-        "name": "Purge freigeben"
       }
     }
   }
