@@ -111,7 +111,10 @@ async def test_blocked_recorder_run_still_updates_last_run_and_persists_it():
     ):
         await manager.async_run()
     assert manager.status["short"]["last_run"] is not None
-    manager._persist.assert_awaited_once()
+    # Persist Working at start and Error at completion so the UI can
+    # immediately show progress and reliably report failures.
+    assert manager._persist.await_count == 2
+    assert manager.status["short"]["purge_status"] == "Error"
     hass.services.async_call.assert_not_called()
 
 
