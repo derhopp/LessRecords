@@ -1,86 +1,26 @@
 # LessRecords
 
-**Scheduled, label-based retention for Home Assistant Recorder's detailed state history.**
+**Flexible, label-based retention for Home Assistant Recorder's detailed state history.** LessRecords supplements Home Assistant's global auto-purge with different retention periods for entities that carry selected labels.
 
 > [!CAUTION]
-> **Irreversible deletion controlled ONLY by each purge device's Simulation mode switch.**
-> A newly created purge device starts with **Simulation ON**. Turning it
-> **OFF** instructs LessRecords to purge matching state history at its next
-> scheduled run, **without another consent screen, approval button, or reset**.
-> The person configuring the integration is responsible for a tested, restorable
-> backup, the label assignments, and the retention periods. Changes to labels
-> or retention can immediately change what will be deleted at the next run.
-> This is a beta integration; do not enable live purge without understanding
-> these consequences.
+> **Live purging permanently deletes historical states.** New purge devices start with **Simulation mode ON**. Turning a device's simulation **OFF** permits real deletion on its next scheduled run **or immediately if you press Purge Now**, with **no additional confirmation**. Verify your entity labels, retention periods, and a restorable Recorder database backup before enabling live purging. Existing simulation switch values are not automatically reset after configuration changes or upgrades.
 
-LessRecords complements, but never disables, Home Assistant Recorder's
-built-in global auto-purge. It uses directly assigned entity labels to select
-which *detailed historical state rows* receive a custom retention period.
-Unmatched entities are not targeted by LessRecords. Home Assistant's global
-Recorder purge still independently affects all recorded entities.
+## Features
 
-## Home Assistant devices
+- Independently configurable retention periods of **1–3650 whole days** for any number of Home Assistant entity labels (at least one label).
+- One shared daily schedule and a **Purge Now** button on every label's virtual purge device.
+- A per-device simulation switch and an **Idle / Working / Error** status sensor.
+- Longest matching retention wins; any matching label still in simulation protects the shared entity.
+- Optional rotating audit file, integration diagnostics and worker-completion logging.
+- Optional, experimental preservation of a synthetic historical state at the retention cutoff, **OFF by default**.
 
-Each selected label creates a virtual purge device (default name: the label)
-with its own editable entities:
+Only labels **directly assigned to enabled entity registry entries** are considered. Device and area labels are not inherited. Entities that do not match any configured LessRecords label are not targeted by LessRecords, but Home Assistant's separate global Recorder purge still applies.
 
-| Entity | Meaning |
-| --- | --- |
-| **Target label** (select) | Select a different direct entity label. |
-| **Retention days** (number) | Edit the rule in whole days, 1–3650. |
-| **Matching entities** (sensor) | Number of enabled entities directly carrying the label, including helpers. Physical device count is an attribute. |
-| **Purge Status** (sensor) | **Idle**, **Working**, or **Error** for the selected device. The last error, run source and completion timestamp are attributes. |
-| **Purge Now** (button) | Starts **only this purge device's label** immediately using its current simulation and retention settings. The button returns immediately; status tracks the ongoing worker. |
-| **Last run** (timestamp) | Most recent attempted scheduled run, including simulations or technical failures. |
-| **Last purge run** (timestamp) | Most recent submitted live Recorder request; **not** confirmation that rows were deleted. |
-| **Next purge run** (timestamp) | Next scheduled evaluation, also shown in simulation; the run mode is an attribute. |
-| **Simulation mode** (switch) | **ON = log proposed purge, never delete. OFF = request actual deletion at next scheduled run.** |
-| **Preserve historical boundary state** (switch) | Experimental synthetic state at the retention boundary, **OFF by default**. |
+## Compatibility and Recorder configuration
 
-The integration's **Configure** (gear) opens only **Add purge device**.
-Select an existing Home Assistant label and the retention time; the new
-device's simulation defaults to ON. The device's own context menu can
-remove the label's LessRecords purge policy; this does not remove historical
-state data. At least one policy is required.
+LessRecords supports **Home Assistant 2026.11+** with **SQLite Recorder only**. Recorder must be running, with global auto-purge enabled and global retention at least as long as your **longest** label retention.
 
-The LessRecords controller device contains a shared **Daily purge time**
-time entity and an **Audit logging** switch (default ON). All label
-devices use this one schedule (default **06:30** local time). There is no
-automatic startup purge or missed-run replay. **Purge Now** allows an immediate
-manual run of only the selected label without changing the daily schedule.
-
-**There are no additional user-approval mechanisms.** No approval button,
-no two-step confirmation, and no fingerprint/target-scope authorization.
-The user's simulation switch remains unchanged on restarts, upgrades,
-label changes, retention changes and device removal. Missing/new switches
-default to ON. Turning OFF is an explicit choice to enable live deletion.
-
-## Label overlap and purge scope
-
-- Only **direct labels** on enabled Home Assistant entity registry entries
-  are eligible. Labels inherited from areas or devices do not apply.
-- If an entity has several configured labels, the **longest retention** wins.
-- If *any* matching configured label has simulation ON, that entity is
-  simulated rather than deleted by LessRecords.
-- Entites without a matching configured label are never passed to LessRecords.
-- LessRecords never sends wildcards or broad domain purges to Recorder;
-  it sends explicit entity IDs in bounded batches.
-- A concurrent change to an entity's label is rechecked before a batch is
-  submitted so it cannot accidentally delete a newly unmatched entity.
-  This is a data-integrity check, **not an authorization step**.
-
-## Recorder prerequisites
-
-- **Home Assistant 2026.11 or newer** with a **SQLite** Recorder database.
-- Keep Recorder's **global** `auto_purge` enabled.
-- Set global Recorder `purge_keep_days` **at least as long as the longest
-  configured label retention**; otherwise the built-in purge may delete
-  history you intended to retain, and LessRecords refuses incompatible runs.
-- LessRecords explicitly targets **detailed state history only**; not
-  short-term or long-term statistics and not arbitrary unrelated event tables.
-
-For example, to keep global history for 365 days while giving certain
-labels shorter retention:
+For example, to keep global history for 365 days while shorter label rules purge selected history earlier:
 
 ```yaml
 recorder:
@@ -88,112 +28,130 @@ recorder:
   purge_keep_days: 365
 ```
 
-Recorder runs operations on its own queue, **one LessRecords batch at a time**.
-LessRecords waits for Recorder's internal purge worker to finish all necessary
-partial passes before submitting the next batch. A `request_submitted` audit
-event confirms queue submission only; **`request_completed` confirms Recorder
-reported that this batch is fully processed**, not a row-by-row deletion
-count or freed database disk space. A failed worker reports
-`request_failed` and the run reports `run_partial`; an indeterminate
-timeout stops submission of further batches. Database compaction remains
-Home Assistant's responsibility.
+LessRecords targets **detailed historical state rows**, not long-term statistics, short-term statistics or unrelated event tables. If Recorder's global retention is shorter than your longest LessRecords policy, LessRecords rejects the run. Global Recorder can independently delete history outside the labels covered by LessRecords.
 
-## Logging and diagnostics
+## Installation
 
-A rotating JSON-lines audit file is enabled by default:
-`/config/less_records_audit.log` (5 MiB and four backup files).
-A LessRecords **Audit log** sensor shows the latest audit event. The
-integration's **Download diagnostics** action includes an excerpt of the
-most recent 20 events. Disable the dedicated file with the controller's
-**Audit logging** switch; events then use the regular HA log.
+### HACS
 
-Audit events include `simulated`, `request_pending`, `request_submitted`,
-`request_completed`, `request_failed`, `request_indeterminate`,
-`run_completed`, `run_partial`, `blocked`, and `skipped_stale_targets`. The latter two describe technical errors or a
-stale batch, not a missing consent or approval. An unwritable audit file
-is logged as an error but does not override Simulation mode OFF.
+1. Open **HACS** and add `https://github.com/derhopp/LessRecords` as a custom **Integration** repository if necessary.
+2. Install **LessRecords**. To install a beta, select the intended pre-release tag in HACS.
+3. Restart Home Assistant.
+4. Go to **Settings → Devices & services → Add integration** and search for **LessRecords**.
 
-## Experimental historical boundary preservation
+The documentation on `main` describes the current development branch; the latest published [pre-release](https://github.com/derhopp/LessRecords/releases) may not yet include every feature shown here. Check the release notes for your installed tag.
 
-Sparse-history entities may otherwise have no detailed state remaining
-within their retention window. When **Preserve historical boundary state**
-is enabled, an experimental Recorder worker task duplicates the most recent
-state older than the cutoff into a synthetic row just inside the retained
-window, and then performs the scoped purge. It does **not** alter the
-current live state machine.
+### Manual installation
 
-**Risk:** this relies on version-sensitive Home Assistant Recorder internals.
-A synthetic state is an approximation, not an actual observation, and can
-mislead counters, totals, integrations, and some graphs. Unknown/unavailable
-sources are skipped. A failed anchor write prevents that particular purge
-batch to protect database integrity. Leave this option OFF unless it has
-been tested on disposable SQLite history and you have a verified backup.
+Copy the repository directory `custom_components/less_records` to:
 
-## Development and validation
+```text
+<home-assistant-config>/custom_components/less_records/
+```
 
-- Source: [derhopp/LessRecords](https://github.com/derhopp/LessRecords)
-- English documentation: [requirements](docs/REQUIREMENTS.md) and
-  [test plan](docs/TEST_PLAN.md)
-- HACS/Marketplace, Home Assistant hassfest, Python/pytest regression
-  suite, Ruff and JSON checks run on GitHub Actions for `main`.
+Restart Home Assistant and add the integration under **Settings → Devices & services**.
 
-A published beta does **not** certify a full real-Recorder database
-end-to-end test or backup restoration. The user is responsible for
-testing before enabling destructive mode.
+## Configure LessRecords
 
-## License
+During first-time setup, choose a **daily purge time** (default **06:30** in Home Assistant's local time zone), optionally enable the dedicated **audit log** (ON by default), and choose at least one existing Home Assistant label with its retention period. You can add further label rules during setup.
 
-MIT — see [LICENSE](LICENSE).
+LessRecords creates **one purge device per label**. Every newly created purge device starts with **Simulation mode ON**. No purge starts automatically when the integration is installed or when Home Assistant restarts.
 
-## Large histories and verified batch processing (0.1.0b6)
+### Central LessRecords controller
 
-Large jobs (for example 851 labeled entities) are split into batches of up to
-50 entity IDs. Each batch is processed completely on the Recorder worker
-before the next batch is queued. Recorder's own purging may require multiple
-passes, each of which is requeued internally before a successful completion
-is reported to LessRecords. This avoids flooding Recorder's queue with
-18 independent long-running jobs.
+| Entity | Function |
+| --- | --- |
+| **Daily purge time** | Sets the shared schedule for all purge devices. |
+| **Audit logging** | Enables or disables the dedicated file, default ON. |
+| **Audit log** | Shows the latest event; download diagnostics for recent entries. |
 
-With boundary preservation enabled, source-state lookup uses bulk metadata
-queries rather than a separate source + duplication query for every entity;
-anchors are inserted only once even if Recorder needs multiple purge passes.
-Completion and worker failures are reflected in the audit. On worker
-failure, the remaining batches are still attempted; when a worker never
-reports completion within two hours, the run is labeled indeterminate and
-remaining batches are not submitted. A queued task can continue after that
-timeout. The status sensors retain the last *submitted* request time, not
-last completed request time.
+The integration's **Configure** gear opens only **Add purge device**. To change an existing policy, edit the entities on its device. To delete a policy, open its purge device's **context menu → Delete**. Removing a purge device removes its LessRecords rule, **not** any historical Recorder rows. The final remaining policy cannot be removed this way.
 
-**CI tests and worker acknowledgements still do not prove an actual row
-count** or guarantee that SQLite disk space shrinks. For a database that
-has been heavily purged, use a read-only history check and a verified backup;
-repacking/vacuuming is a separate Recorder responsibility.
+### Purge-device entities
 
-## Manual Purge Now and Purge Status
+| Entity | Function |
+| --- | --- |
+| **Target label** | Choose another existing label for this rule. |
+| **Retention days** | Set the number of whole days, from 1 to 3650. |
+| **Simulation mode** | **ON:** audit only. **OFF:** allow irreversible Recorder deletion. |
+| **Purge Now** | Run **only this label** immediately, respecting simulation and overlaps. |
+| **Purge Status** | `Idle`, `Working` or `Error`, with details in its attributes. |
+| **Matching entities** | Number of enabled entities directly carrying the label, including helpers. Physical device count is an attribute. |
+| **Last run** | Last scheduled or manual run attempt, including simulation. |
+| **Last purge run** | Last submitted live Recorder request; **not** proof of finished deletion. |
+| **Next purge run** | Next scheduled evaluation, including while simulating. |
+| **Preserve historical boundary state** | Experimental synthetic cutoff state; **OFF by default**. |
 
-Each label purge device has its own **Purge Now** button and **Purge Status**
-sensor. Pressing the button starts a manual run of that label **only**; it
-does not run other unrelated labels or alter the daily schedule. The same
-Recorder validation, 50-entity batching, overlap retention, boundary option,
-audit, and per-device simulation rules apply as during scheduled execution.
+Entity names are available in English and German. Device names default to the label name.
 
-- **Simulation ON:** Purge Now records only proposed deletions and returns to
-  `Idle`; nothing is sent to Recorder.
-- **Simulation OFF:** Purge Now submits real, irreversible deletions for
-  eligible entities. There is **no additional confirmation or approval**.
-- A shared entity matching another label that is simulated remains protected.
-  Longest matching retention still wins.
-- **Working:** the selected purge device is processing or waiting for the
-  Recorder worker. **Idle:** the run completed without detected errors.
-  **Error:** validation, Recorder or another runtime failure occurred.
-- Error details, run source (`manual` or `scheduled`), and the last
-  completion timestamp are exposed as sensor attributes. Existing timestamp
-  sensors are unchanged.
-- Manual and scheduled purges share a lock. A second manual request during an
-  active or already queued run is refused rather than enqueuing overlapping
-  Recorder operations. A restarted Home Assistant instance marks previously
-  unfinished `Working` states as `Error`.
+## Simulation, overlapping labels and Purge Now
 
-**Caution:** `Idle` means the execution completed, not proof of a particular
-number of deleted SQLite rows. An interrupted or timed-out Recorder task may
-continue inside Recorder. Back up your history before enabling live purging.
+**Simulation ON** means an audit of proposed deletions without changing Recorder history for matching entities. **Simulation OFF** permits actual deletion at the next scheduled run or on **Purge Now**. No secondary approval, scope fingerprint or confirmation dialog is used. Newly added rules simulate by default, while existing simulation switches keep their chosen state when edited.
+
+If an entity has several configured labels, the **longest retention** is applied. If **any** of those labels has simulation ON, that entity remains protected from LessRecords deletion.
+
+Example: label A retains **10 days**, label B **30 days**. An entity carrying both labels uses **30 days** when both labels have simulation OFF. If either label has simulation ON, the shared entity is simulated instead of deleted.
+
+Pressing **Purge Now** runs only the selected label, without triggering unrelated labels or changing the daily schedule. The button returns immediately while the Recorder worker continues. Manual and scheduled runs share a lock: a second manual request during active or queued work is rejected.
+
+### Purge Status
+
+| Status | Meaning |
+| --- | --- |
+| **Idle** | No run active. The last run finished without a detected error, or this device has not run yet. |
+| **Working** | The label is being evaluated, simulated or processed by the Recorder worker. |
+| **Error** | Validation, a failed/skipped batch, timeout or interrupted run was detected. |
+
+The status entity also exposes **last error**, **run source** (`manual` / `scheduled`), and **last completion**. After a restart, a persisted unfinished `Working` state becomes `Error`.
+
+`Idle` does **not** prove a specific number of SQLite rows were deleted.
+
+## Large databases and audit logging
+
+LessRecords accepts up to **1,500 targeted entities per run** and splits deletion into batches of up to **50 entities**. The next batch is queued only after the Recorder worker reports that the previous one completed. For example, a purge involving **851 entities** requires **18 batches**. Some batches can succeed even if others fail.
+
+The dedicated rotating audit file defaults to:
+
+```text
+/config/less_records_audit.log
+```
+
+It is limited to **5 MiB** per file with **four backups**. The integration's **Download diagnostics** action includes a recent excerpt. If the file is disabled, audit events go to the regular Home Assistant log.
+
+| Audit event | Interpretation |
+| --- | --- |
+| `simulated` | Proposed action only; no deletion submitted for the batch. |
+| `request_pending` | About to queue a live batch. |
+| `request_submitted` | Queued with Recorder; **not yet completed**. |
+| `request_completed` | Recorder reported that the batch processing completed. |
+| `request_failed` | A queue/worker operation failed. |
+| `request_indeterminate` | Worker result unavailable after two hours; the task may continue. |
+| `run_completed` | Run finished without detected batch failures. |
+| `run_partial` | Some batches failed or were skipped. |
+| `blocked` / `skipped_stale_targets` | Technical incompatibility or a changed/invalid target. |
+
+A `request_completed` event does not report the **number of deleted rows** or guarantee that the SQLite database file shrinks. Database compaction is separate.
+
+## Troubleshooting
+
+**History was not deleted:** Check **Simulation mode** first. Then inspect **Purge Status → last error**, the audit log and Recorder errors. Confirm that labels are assigned directly to the intended entities, Recorder uses SQLite, global `auto_purge` is enabled and `purge_keep_days` covers the longest label retention.
+
+**`request_submitted` appears but the purge seems incomplete:** Look for `request_completed`, `request_failed`, `request_indeterminate` and `run_partial`. Recorder may need several processing passes. Do not rely on database file size to verify row deletion; check historical data against a backed-up test instance.
+
+**Purge Now or Purge Status is missing:** Confirm that your installed HACS tag contains those features and restart Home Assistant after upgrading. The `main` branch may be ahead of the published pre-release.
+
+**Another purge is already working:** A concurrent manual run is rejected to avoid overlapping Recorder work. A timed-out Recorder task may still be running even when LessRecords reports an error.
+
+## Experimental: preserve historical boundary state
+
+Sparse-history entities may otherwise have no remaining state within the retention window. When enabled for a label, LessRecords attempts to create a **synthetic historical state** just inside the cutoff from the last older value, before purging that batch.
+
+This value is **not a real measurement**. It may mislead graphs, counters, totals or integrations that depend on the precise meaning of historical states. This feature relies on version-sensitive Recorder internals, skips unknown/unavailable source values and can fail independently of ordinary purging. **Keep it OFF unless you have tested it on disposable SQLite history and verified your backup.**
+
+## Support and license
+
+Report bugs using [GitHub Issues](https://github.com/derhopp/LessRecords/issues). Include the installed version, relevant Recorder errors, Purge Status attributes and **redacted** audit events; do not post personal entity names or household history publicly.
+
+Source, automated validation and pre-releases are on [GitHub](https://github.com/derhopp/LessRecords). Automated pytest, Ruff, hassfest and HACS checks do not replace a real Recorder end-to-end test or a verified backup restoration.
+
+MIT license — see [LICENSE](LICENSE).

@@ -1,23 +1,14 @@
-# GitHub Repository Metadata
+# GitHub Repository Details
 
-These are the **suggested settings** for the GitHub repository's About section.
-Repository markdown does not change About fields automatically.
+Suggested values for the GitHub **About** section. Editing this file does not update the repository settings automatically.
 
-- **Repository:** derhopp/LessRecords
-- **Description:** Safe, label-based retention policies for Home Assistant Recorder history, with scheduled purging, dry runs, and audit logging.
-- **Topics:** \`home-assistant\`, \`homeassistant\`, \`home-assistant-integration\`, \`hacs\`, \`marketplace\`, \`recorder\`, \`history\`, \`retention\`, \`data-retention\`, \`purge\`, \`labels\`, \`database\`
-- **Homepage:** leave blank until a documentation site exists.
-- **Visibility:** public.
-- **Default branch:** main.
-- **License:** MIT.
-- **Issues:** should be enabled.
-- **Releases/Tags:** no creation before express request.
+- **Repository:** [derhopp/LessRecords](https://github.com/derhopp/LessRecords)
+- **Description:** Label-based Home Assistant Recorder retention with scheduled and on-demand purging, per-device simulation, status and audit logging.
+- **Topics:** home-assistant, homeassistant, home-assistant-integration, hacs, recorder, history, retention, data-retention, purge, labels, sqlite, database
+- **Homepage:** The repository README, unless a documentation site is published.
+- **Default branch:** main
+- **License:** MIT
+- **Issue tracker:** [GitHub Issues](https://github.com/derhopp/LessRecords/issues)
+- **Releases:** GitHub pre-releases are published only on explicit request. See the [Releases page](https://github.com/derhopp/LessRecords/releases) for published versions; main can include unreleased features.
 
-The implementation is currently a **development build**, not a published or
-production-validated release.
-
-## Planned release gate
-
-Use successful pytest, hassfest and HACS/Marketplace runs plus confirmed
-SQLite Recorder end-to-end tests. An explicit owner request is necessary
-before publishing any GitHub Release or tag.
+The project is in **beta**. Live purging is irreversible when a purge device's simulation switch is OFF. Operators must verify backups and validate their Recorder configuration.
