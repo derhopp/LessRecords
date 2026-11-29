@@ -29,6 +29,8 @@ with its own editable entities:
 | **Target label** (select) | Select a different direct entity label. |
 | **Retention days** (number) | Edit the rule in whole days, 1–3650. |
 | **Matching entities** (sensor) | Number of enabled entities directly carrying the label, including helpers. Physical device count is an attribute. |
+| **Purge Status** (sensor) | **Idle**, **Working**, or **Error** for the selected device. The last error, run source and completion timestamp are attributes. |
+| **Purge Now** (button) | Starts **only this purge device's label** immediately using its current simulation and retention settings. The button returns immediately; status tracks the ongoing worker. |
 | **Last run** (timestamp) | Most recent attempted scheduled run, including simulations or technical failures. |
 | **Last purge run** (timestamp) | Most recent submitted live Recorder request; **not** confirmation that rows were deleted. |
 | **Next purge run** (timestamp) | Next scheduled evaluation, also shown in simulation; the run mode is an attribute. |
@@ -44,7 +46,8 @@ state data. At least one policy is required.
 The LessRecords controller device contains a shared **Daily purge time**
 time entity and an **Audit logging** switch (default ON). All label
 devices use this one schedule (default **06:30** local time). There is no
-automatic startup purge or missed-run replay.
+automatic startup purge or missed-run replay. **Purge Now** allows an immediate
+manual run of only the selected label without changing the daily schedule.
 
 **There are no additional user-approval mechanisms.** No approval button,
 no two-step confirmation, and no fingerprint/target-scope authorization.
@@ -165,3 +168,32 @@ last completed request time.
 count** or guarantee that SQLite disk space shrinks. For a database that
 has been heavily purged, use a read-only history check and a verified backup;
 repacking/vacuuming is a separate Recorder responsibility.
+
+## Manual Purge Now and Purge Status
+
+Each label purge device has its own **Purge Now** button and **Purge Status**
+sensor. Pressing the button starts a manual run of that label **only**; it
+does not run other unrelated labels or alter the daily schedule. The same
+Recorder validation, 50-entity batching, overlap retention, boundary option,
+audit, and per-device simulation rules apply as during scheduled execution.
+
+- **Simulation ON:** Purge Now records only proposed deletions and returns to
+  `Idle`; nothing is sent to Recorder.
+- **Simulation OFF:** Purge Now submits real, irreversible deletions for
+  eligible entities. There is **no additional confirmation or approval**.
+- A shared entity matching another label that is simulated remains protected.
+  Longest matching retention still wins.
+- **Working:** the selected purge device is processing or waiting for the
+  Recorder worker. **Idle:** the run completed without detected errors.
+  **Error:** validation, Recorder or another runtime failure occurred.
+- Error details, run source (`manual` or `scheduled`), and the last
+  completion timestamp are exposed as sensor attributes. Existing timestamp
+  sensors are unchanged.
+- Manual and scheduled purges share a lock. A second manual request during an
+  active or already queued run is refused rather than enqueuing overlapping
+  Recorder operations. A restarted Home Assistant instance marks previously
+  unfinished `Working` states as `Error`.
+
+**Caution:** `Idle` means the execution completed, not proof of a particular
+number of deleted SQLite rows. An interrupted or timed-out Recorder task may
+continue inside Recorder. Back up your history before enabling live purging.

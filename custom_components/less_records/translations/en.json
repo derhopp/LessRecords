@@ -94,11 +94,19 @@
       },
       "audit_log": {
         "name": "Audit log"
+      },
+      "purge_status": {
+        "name": "Purge Status"
       }
     },
     "time": {
       "daily_purge_time": {
         "name": "Daily purge time"
+      }
+    },
+    "button": {
+      "purge_now": {
+        "name": "Purge Now"
       }
     }
   }

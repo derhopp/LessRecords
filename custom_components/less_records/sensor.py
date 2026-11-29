@@ -27,6 +27,7 @@ SCAN_INTERVAL = timedelta(minutes=1)
 
 SENSORS = {
     "matching_devices": "Matching entities",
+    "purge_status": "Purge Status",
     "last_purge_run": "Last purge run",
     "last_run": "Last run",
     "next_purge_run": "Next purge run",
@@ -68,9 +69,15 @@ class PurgePolicySensor(LabelPolicyEntity, SensorEntity):
         )
         if key == "matching_devices":
             self._attr_icon = "mdi:devices"
+        if key == "purge_status":
+            self._attr_icon = "mdi:progress-clock"
 
     @property
     def native_value(self) -> Any:
+        if self.key == "purge_status":
+            return self.manager.status.get(self.label_id, {}).get(
+                "purge_status", "Idle"
+            )
         if self.key == "matching_devices":
             entities, _ = targets_for_policy(self.hass, self.label_id)
             return len(entities)
@@ -90,6 +97,13 @@ class PurgePolicySensor(LabelPolicyEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
+        if self.key == "purge_status":
+            details = self.manager.status.get(self.label_id, {})
+            return {
+                "last_error": details.get("last_error"),
+                "run_source": details.get("run_source"),
+                "last_completed": details.get("last_completed"),
+            }
         if self.key == "matching_devices":
             entities, devices = targets_for_policy(self.hass, self.label_id)
             return {

@@ -87,6 +87,7 @@ class LessRecordsManager:
         self.entry = entry
         self._unsubscribe: Any = None
         self._lock = asyncio.Lock()
+        self._manual_pending = False
         self._last_run_date: date | None = None
         self._store: Store = Store(hass, STATE_STORE_VERSION, f"{DOMAIN}.{entry.entry_id}")
         self.status: dict[str, dict[str, str | None]] = {}
@@ -103,6 +104,11 @@ class LessRecordsManager:
                 if isinstance(label, str) and isinstance(values, dict)
             }
             self.last_audit = data.get("last_audit", {})
+            # An interrupted in-progress worker cannot be reported as Idle.
+            for values in self.status.values():
+                if values.get("purge_status") == "Working":
+                    values["purge_status"] = "Error"
+                    values["last_error"] = "Home Assistant restarted during purge"
 
     async def _persist(self) -> None:
         await self._store.async_save(
@@ -164,224 +170,303 @@ class LessRecordsManager:
             raise PolicyError(f"Entity removed from registry: {entity_id}")
         return set(entry.labels or ()) & policies.keys()
 
-    async def async_run(self) -> None:
-        """Execute label-specific simulations or bounded Recorder queue jobs.
+    @callback
+    def async_schedule_manual_run(self, label_id: str) -> None:
+        """Queue a single-label run without blocking the button service call."""
+        from homeassistant.exceptions import HomeAssistantError
 
-        Any label in simulation prevents *all* deletions for an entity bearing
-        that label, including overlapping-label entities. Longest retention
-        still wins whenever a live purge is permitted.
+        policies = get_settings(self.entry).get(CONF_POLICIES, {})
+        if not isinstance(policies, dict) or label_id not in policies:
+            raise HomeAssistantError("This LessRecords purge device no longer exists")
+        if self._lock.locked() or self._manual_pending:
+            raise HomeAssistantError("Another LessRecords purge is already working")
+
+        self._manual_pending = True
+        try:
+            task = self.hass.async_create_task(self.async_run(label_id=label_id))
+        except Exception:
+            self._manual_pending = False
+            raise
+        task.add_done_callback(self._manual_task_done)
+
+    @callback
+    def _manual_task_done(self, task: asyncio.Task) -> None:
+        """Allow another run after the previous task has fully exited."""
+        self._manual_pending = False
+        if task.cancelled():
+            return
+        try:
+            task.result()
+        except Exception:
+            _LOGGER.exception("Unexpected error in manual LessRecords run")
+
+    async def async_run(self, label_id: str | None = None) -> None:
+        """Run all policies on schedule, or exactly one selected label now.
+
+        Both paths use the same Recorder validation and per-label simulation
+        rules. Manual triggering never changes simulation or retention.
         """
-        from .settings import boundary_enabled, is_simulation
-
-        if self._lock.locked():
-            _LOGGER.warning("LessRecords skipped concurrent run")
+        if self._lock.locked() or (label_id is None and self._manual_pending):
+            _LOGGER.warning("LessRecords skipped concurrent scheduled run")
             return
 
         async with self._lock:
             settings = get_settings(self.entry)
-            # Even a blocked run is a scheduled attempt and must appear in
-            # each purge-device's Last run sensor.
-            tentative = settings.get(CONF_POLICIES)
-            if isinstance(tentative, dict):
-                attempted_at = datetime.now(timezone.utc).isoformat()
-                for label_id in tentative:
-                    if isinstance(label_id, str):
-                        self.status.setdefault(label_id, {})["last_run"] = attempted_at
-            try:
-                policies = validate_policies(settings[CONF_POLICIES])
-                plan = preflight(self.hass, settings)
-            except (KeyError, TypeError, PolicyError) as err:
-                _LOGGER.error("LessRecords blocked run: %s", err)
-                try:
-                    await self._audit("blocked", reason=str(err))
-                except OSError:
-                    _LOGGER.exception("Audit of blocked purge failed")
-                await self._persist()
+            configured = settings.get(CONF_POLICIES, {})
+            if not isinstance(configured, dict):
+                configured = {}
+            selected = (
+                [label_id] if label_id is not None
+                else list(configured)
+            )
+            if label_id is not None and label_id not in configured:
+                _LOGGER.warning("Purge Now label %s no longer exists", label_id)
                 return
 
-            submitted_batches = 0
-            completed_batches = 0
-            failed_batches = 0
-            simulated_batches = 0
-            for days, entities in plan.by_retention.items():
-                # Batch by *actual* policy behavior, including boundary setting.
-                groups: dict[tuple[bool, bool], list[tuple[str, list[str]]]] = {}
-                for entity_id in entities:
-                    matches = sorted(self._matching_label_ids(entity_id, policies))
-                    if not matches:
-                        await self._audit(
-                            "blocked", reason="An entity lost its configured labels"
-                        )
-                        await self._persist()
-                        return
-                    simulation = any(is_simulation(settings, label) for label in matches)
-                    preserve = any(boundary_enabled(settings, label) for label in matches)
-                    groups.setdefault((simulation, preserve), []).append(
-                        (entity_id, matches)
+            started = datetime.now(timezone.utc).isoformat()
+            trigger = "manual" if label_id is not None else "scheduled"
+            for label in selected:
+                state = self.status.setdefault(label, {})
+                state["last_run"] = started
+                state["purge_status"] = "Working"
+                state["last_error"] = None
+                state["run_source"] = trigger
+            # This dispatcher notification makes Working immediately visible.
+            await self._persist()
+
+            errors: dict[str, str] = {}
+            finished = False
+            try:
+                await self._async_execute_batches(label_id, selected, errors)
+                finished = True
+            except (KeyError, TypeError, PolicyError) as err:
+                _LOGGER.error("LessRecords purge refused: %s", err)
+                for label in selected:
+                    errors[label] = str(err)
+                await self._safe_audit(
+                    "blocked", trigger=trigger, target_label=label_id,
+                    reason=str(err),
+                )
+            except Exception as err:
+                _LOGGER.exception("LessRecords unexpected purge failure")
+                for label in selected:
+                    errors[label] = str(err)
+                await self._safe_audit(
+                    "run_failed", trigger=trigger, target_label=label_id,
+                    reason=str(err),
+                )
+            finally:
+                # A cancelled/aborted run must never retain a false Idle
+                # status, even when some Recorder batches succeeded.
+                if not finished and not errors:
+                    errors.update(dict.fromkeys(selected, "Run interrupted"))
+                completed_at = datetime.now(timezone.utc).isoformat()
+                for label in selected:
+                    state = self.status.setdefault(label, {})
+                    state["purge_status"] = "Error" if label in errors else "Idle"
+                    state["last_error"] = errors.get(label)
+                    state["last_completed"] = completed_at
+                await self._persist()
+
+    async def _safe_audit(self, action: str, **details: Any) -> None:
+        """Audit without letting an optional log-file error change purge mode."""
+        try:
+            await self._audit(action, **details)
+        except OSError:
+            _LOGGER.exception("Could not write LessRecords audit event %s", action)
+
+    async def _async_execute_batches(
+        self,
+        label_id: str | None,
+        selected: list[str],
+        errors: dict[str, str],
+    ) -> None:
+        """Execute all eligible batches with one outstanding Recorder job."""
+        from .settings import boundary_enabled, is_simulation
+
+        settings = get_settings(self.entry)
+        policies = validate_policies(settings[CONF_POLICIES])
+        plan = preflight(self.hass, settings)
+        submitted_batches = 0
+        completed_batches = 0
+        failed_batches = 0
+        simulated_batches = 0
+        trigger = "manual" if label_id is not None else "scheduled"
+
+        for days, entities in plan.by_retention.items():
+            groups: dict[tuple[bool, bool], list[tuple[str, list[str]]]] = {}
+            for entity_id in entities:
+                matches = sorted(self._matching_label_ids(entity_id, policies))
+                if label_id is not None and label_id not in matches:
+                    continue
+                if not matches:
+                    raise PolicyError(
+                        f"Entity {entity_id} lost its configured labels"
+                    )
+                simulation = any(
+                    is_simulation(settings, label) for label in matches
+                )
+                preserve = any(
+                    boundary_enabled(settings, label) for label in matches
+                )
+                groups.setdefault((simulation, preserve), []).append(
+                    (entity_id, matches)
+                )
+
+            for (simulation, preserve), items in groups.items():
+                for offset in range(0, len(items), BATCH_SIZE):
+                    batch_items = items[offset : offset + BATCH_SIZE]
+                    batch = [entity_id for entity_id, _ in batch_items]
+                    affected_labels = sorted({
+                        label
+                        for _, matches in batch_items
+                        for label in matches
+                    })
+                    reported_labels = (
+                        [label_id] if label_id is not None
+                        else affected_labels
                     )
 
-                for (simulation, preserve), items in groups.items():
-                    for offset in range(0, len(items), BATCH_SIZE):
-                        batch_items = items[offset : offset + BATCH_SIZE]
-                        batch = [entity_id for entity_id, _ in batch_items]
-                        affected_labels = sorted(
-                            {label for _, matches in batch_items for label in matches}
-                        )
-
-                        if not simulation:
-                            # Re-evaluate the *current* registry/policy before
-                            # submitting a destructive Recorder request, but
-                            # never require an additional user approval.
-                            try:
-                                current_settings = get_settings(self.entry)
-                                fresh = preflight(self.hass, current_settings)
-                                current_policies = validate_policies(
-                                    current_settings[CONF_POLICIES]
-                                )
-                                if any(
-                                    is_simulation(current_settings, label)
-                                    for label in affected_labels
-                                ):
-                                    # A user switched a matching label back to
-                                    # simulation while this run was in progress.
-                                    await self._audit(
-                                        "simulated",
-                                        labels=affected_labels,
-                                        entities=batch,
-                                        keep_days=days,
-                                        reason="Simulation switched on during run",
-                                    )
-                                    simulated_batches += 1
-                                    continue
-                                for entity_id, matches in batch_items:
-                                    if (
-                                        entity_id not in fresh.by_retention.get(days, ())
-                                        or self._matching_label_ids(
-                                            entity_id, current_policies
-                                        ) != set(matches)
-                                        or any(
-                                            boundary_enabled(current_settings, label)
-                                            for label in matches
-                                        ) != preserve
-                                    ):
-                                        raise PolicyError(
-                                            "Target policy changed during run"
-                                        )
-                            except (KeyError, PolicyError, TypeError) as err:
-                                _LOGGER.warning(
-                                    "LessRecords skipped stale batch: %s", err
-                                )
-                                await self._audit(
-                                    "skipped_stale_targets",
-                                    reason=str(err),
+                    if not simulation:
+                        # Recheck current data integrity before the destructive
+                        # submission. No secondary user authorization exists.
+                        try:
+                            current_settings = get_settings(self.entry)
+                            fresh = preflight(self.hass, current_settings)
+                            current_policies = validate_policies(
+                                current_settings[CONF_POLICIES]
+                            )
+                            if any(
+                                is_simulation(current_settings, label)
+                                for label in affected_labels
+                            ):
+                                await self._safe_audit(
+                                    "simulated",
+                                    trigger=trigger,
+                                    target_label=label_id,
                                     labels=affected_labels,
                                     entities=batch,
                                     keep_days=days,
+                                    reason="Simulation switched on during run",
                                 )
-                                failed_batches += 1
+                                simulated_batches += 1
                                 continue
-
-                        context = {
-                            "entities": batch,
-                            "labels": affected_labels,
-                            "keep_days": days,
-                            "dry_run": simulation,
-                            "preserve_boundary": preserve,
-                            "fingerprint": plan.fingerprint,
-                        }
-                        try:
-                            await self._audit(
-                                "simulated" if simulation else "request_pending",
-                                **context,
+                            for entity_id, matches in batch_items:
+                                if (
+                                    entity_id not in fresh.by_retention.get(
+                                        days, ()
+                                    )
+                                    or self._matching_label_ids(
+                                        entity_id, current_policies
+                                    ) != set(matches)
+                                    or any(
+                                        boundary_enabled(
+                                            current_settings, label
+                                        )
+                                        for label in matches
+                                    ) != preserve
+                                ):
+                                    raise PolicyError(
+                                        "Target policy changed during run"
+                                    )
+                        except (KeyError, PolicyError, TypeError) as err:
+                            _LOGGER.warning(
+                                "LessRecords skipped stale batch: %s", err
                             )
-                        except OSError:
-                            _LOGGER.exception(
-                                "Audit file is unwritable; Recorder request will "
-                                "proceed as explicitly configured by the user"
+                            await self._safe_audit(
+                                "skipped_stale_targets",
+                                trigger=trigger,
+                                target_label=label_id,
+                                reason=str(err),
+                                labels=affected_labels,
+                                entities=batch,
+                                keep_days=days,
                             )
-                        if simulation:
-                            simulated_batches += 1
-                            continue
-
-                        # Queue exactly ONE batch. The returned Future is
-                        # resolved only after the Recorder thread finishes all
-                        # purge passes (or reports an internal failure).
-                        try:
-                            recorder = check_recorder(self.hass, policies)
-                            outcome_future = queue_verified_purge(
-                                recorder, batch, days, preserve
-                            )
-                            submitted_batches += 1
-                            for label in affected_labels:
-                                self.status.setdefault(label, {})[
-                                    "last_purge_run"
-                                ] = datetime.now(timezone.utc).isoformat()
-                            try:
-                                await self._audit("request_submitted", **context)
-                            except OSError:
-                                _LOGGER.exception(
-                                    "Recorder batch queued; post-audit failed"
-                                )
-
-                            # Shield keeps the worker Future valid if the
-                            # watchdog times out. Do not enqueue further
-                            # batches after an indeterminate timeout.
-                            result = await asyncio.wait_for(
-                                asyncio.shield(
-                                    asyncio.wrap_future(outcome_future)
-                                ),
-                                timeout=7200,
-                            )
-                        except TimeoutError:
-                            _LOGGER.error(
-                                "LessRecords Recorder batch outcome unknown "
-                                "after 7200 seconds: %s", batch
-                            )
-                            try:
-                                await self._audit(
-                                    "request_indeterminate",
-                                    **context,
-                                    reason="Recorder worker did not report completion",
-                                )
-                            except OSError:
-                                _LOGGER.exception("Audit after timeout failed")
-                            await self._persist()
-                            return
-                        except Exception as err:
+                            for label in reported_labels:
+                                errors[label] = str(err)
                             failed_batches += 1
-                            _LOGGER.exception(
-                                "LessRecords Recorder batch failed (%s targets)",
-                                len(batch),
-                            )
-                            try:
-                                await self._audit(
-                                    "request_failed", **context,
-                                    reason=str(err),
-                                )
-                            except OSError:
-                                _LOGGER.exception("Audit of worker failure failed")
                             continue
 
-                        completed_batches += 1
-                        try:
-                            await self._audit(
-                                "request_completed",
-                                **context,
-                                recorder_passes=result.passes,
-                                boundary_anchors_created=result.anchors_created,
-                                note="Recorder worker finished the batch; not a row count",
-                            )
-                        except OSError:
-                            _LOGGER.exception("Audit of completed batch failed")
+                    context = {
+                        "entities": batch,
+                        "labels": affected_labels,
+                        "keep_days": days,
+                        "dry_run": simulation,
+                        "preserve_boundary": preserve,
+                        "fingerprint": plan.fingerprint,
+                        "trigger": trigger,
+                        "target_label": label_id,
+                    }
+                    await self._safe_audit(
+                        "simulated" if simulation else "request_pending",
+                        **context,
+                    )
+                    if simulation:
+                        simulated_batches += 1
+                        continue
 
-            try:
-                await self._audit(
-                    "run_partial" if failed_batches else "run_completed",
-                    submitted_batches=submitted_batches,
-                    completed_batches=completed_batches,
-                    failed_batches=failed_batches,
-                    simulated_batches=simulated_batches,
-                )
-            except OSError:
-                _LOGGER.exception("Could not audit run summary")
-            await self._persist()
+                    try:
+                        recorder = check_recorder(self.hass, policies)
+                        outcome_future = queue_verified_purge(
+                            recorder, batch, days, preserve
+                        )
+                        submitted_batches += 1
+                        now = datetime.now(timezone.utc).isoformat()
+                        for label in reported_labels:
+                            self.status.setdefault(label, {})[
+                                "last_purge_run"
+                            ] = now
+                        await self._safe_audit(
+                            "request_submitted", **context
+                        )
+                        result = await asyncio.wait_for(
+                            asyncio.shield(
+                                asyncio.wrap_future(outcome_future)
+                            ),
+                            timeout=7200,
+                        )
+                    except TimeoutError:
+                        _LOGGER.error(
+                            "LessRecords Recorder batch outcome unknown "
+                            "after 7200 seconds: %s", batch
+                        )
+                        await self._safe_audit(
+                            "request_indeterminate",
+                            **context,
+                            reason="Recorder worker did not report completion",
+                        )
+                        raise RuntimeError(
+                            "Recorder task exceeded two-hour timeout; "
+                            "outstanding work may still be running"
+                        ) from None
+                    except Exception as err:
+                        failed_batches += 1
+                        _LOGGER.exception(
+                            "LessRecords Recorder batch failed (%s targets)",
+                            len(batch),
+                        )
+                        for label in reported_labels:
+                            errors[label] = str(err)
+                        await self._safe_audit(
+                            "request_failed", **context, reason=str(err)
+                        )
+                        continue
+
+                    completed_batches += 1
+                    await self._safe_audit(
+                        "request_completed",
+                        **context,
+                        recorder_passes=result.passes,
+                        boundary_anchors_created=result.anchors_created,
+                        note="Recorder worker finished the batch; not a row count",
+                    )
+
+        await self._safe_audit(
+            "run_partial" if failed_batches else "run_completed",
+            trigger=trigger,
+            target_label=label_id,
+            submitted_batches=submitted_batches,
+            completed_batches=completed_batches,
+            failed_batches=failed_batches,
+            simulated_batches=simulated_batches,
+        )

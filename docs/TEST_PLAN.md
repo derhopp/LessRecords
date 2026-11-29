@@ -56,3 +56,20 @@ integration has passed all manual Recorder end-to-end testing.
 - [ ] Manual test on a disposable full Home Assistant SQLite Recorder database:
   verify actual deletion of pre-cutoff states, idempotency, sparse boundary
   rows, queue fairness, restart recovery, and 800+ entity performance.
+
+## Per-label manual run and status
+
+- [ ] Both EN/DE device labels and unique IDs show a Purge Now button and
+  Purge Status sensor (Idle, Working, Error).
+- [ ] Simulation ON + Purge Now records a simulation and never calls Recorder;
+  Simulation OFF performs the real purge, without another confirmation.
+- [ ] Manual label A does not purge unrelated label B. Shared entities use
+  longest-retention semantics and remain simulated if another label is ON.
+- [ ] Purge Status becomes Working before Recorder completion and Idle only
+  after the final Future resolves; worker failures and preflight errors
+  produce Error and retain a helpful error attribute.
+- [ ] Concurrent manual presses and manual/scheduled overlap cannot queue
+  extra work. Manual pressing does not adjust the next scheduled daily run.
+- [ ] After a restart, persisted Working status must become Error.
+- [ ] Large 851+ entity runs retain sequential Recorder batching and do not
+  regress due to manual triggering.

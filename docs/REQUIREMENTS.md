@@ -80,3 +80,27 @@ roundtrips. The anchor session is committed before the deletion pass. An
 anchor-insertion error fails that batch and is returned through the Future.
 The worker has exclusive ownership of all Recorder SQL operations; never
 query Recorder from the Home Assistant event loop.
+
+## Manual, label-scoped execution and status
+
+Every virtual purge device exposes a `button.purge_now` and
+`sensor.purge_status` (with stable, distinct label-specific IDs).
+A manual execution targets only the chosen label's eligible entities; unlike
+the shared daily schedule it does not evaluate unrelated labels for deletion.
+For an entity with several labels, the longest retention wins and any
+matching label with Simulation ON protects it from deletion.
+
+Button execution is nonblocking and schedules the same preflight, serial
+Recorder queue task, logging and boundary preservation logic as the daily
+run. It never changes simulation or retention. Pressing while another purge
+is active/pending rejects the new run instead of queuing multiple operations.
+Simulation OFF immediately allows a real purge; no extra confirmation.
+
+The label's status is `Idle` by default, `Working` during execution,
+and `Error` on any failed/skipped batch or validation error. Additional
+attributes include the error text, run trigger and last completion time.
+This status is updated through the existing dispatcher and stored across
+restarts. An unfinished `Working` state after a restart is marked `Error`.
+Do not assign `Idle` merely because Recorder accepted a queue request:
+wait for the actual worker Future. A timeout is an error with an
+indeterminate Recorder outcome.

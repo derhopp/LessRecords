@@ -24,7 +24,7 @@ CONF_POLICY_IDS = "policy_ids"
 CONF_ACTIVE_LABELS = "active_labels"
 PLATFORMS = (
     Platform.SENSOR, Platform.NUMBER, Platform.SELECT, Platform.SWITCH,
-    Platform.TIME,
+    Platform.TIME, Platform.BUTTON,
 )
 STATE_STORE_VERSION = 1
 MAX_AUDIT_PREVIEW = 20
