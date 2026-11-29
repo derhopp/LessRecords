@@ -60,3 +60,23 @@ Functional and regression tests, HACS/Marketplace and hassfest validation
 must pass on the release commit. Full disposable SQLite Recorder end-to-end
 testing remains a separate production-risk requirement. Release only as an
 explicitly requested **GitHub pre-release**, never as a stable release.
+
+## Large Recorder jobs and durable completion semantics (v0.1.0b6)
+
+Do not treat successful `recorder.purge_entities` service dispatch as actual
+completion. Instead, the integration queues one bounded RecorderTask and waits
+on a thread-safe Future resolved from the Recorder worker only after
+`purge_entity_data` returns True. Partial (False) passes requeue the same
+task; no second batch is queued until the first is completed. Worker errors
+are captured in the Future and surfaced to the audit as `request_failed`.
+A two-hour watchdog records `request_indeterminate`, ceases new submissions,
+and cannot cancel already queued Recorder jobs. A capped maximum number of
+worker passes guards against accidental infinite retry.
+
+The optional retention-boundary work is performed once per batch in one
+Recorder-worker transaction before the first purge pass. Bulk correlated
+metadata lookups and a single existing-anchor query avoid per-entity database
+roundtrips. The anchor session is committed before the deletion pass. An
+anchor-insertion error fails that batch and is returned through the Future.
+The worker has exclusive ownership of all Recorder SQL operations; never
+query Recorder from the Home Assistant event loop.

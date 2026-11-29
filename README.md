@@ -85,9 +85,15 @@ recorder:
   purge_keep_days: 365
 ```
 
-Recorder runs operations on its own queue. A `request_submitted` audit event
-does not guarantee rows were deleted or database disk space was freed.
-Database compaction remains Home Assistant's responsibility.
+Recorder runs operations on its own queue, **one LessRecords batch at a time**.
+LessRecords waits for Recorder's internal purge worker to finish all necessary
+partial passes before submitting the next batch. A `request_submitted` audit
+event confirms queue submission only; **`request_completed` confirms Recorder
+reported that this batch is fully processed**, not a row-by-row deletion
+count or freed database disk space. A failed worker reports
+`request_failed` and the run reports `run_partial`; an indeterminate
+timeout stops submission of further batches. Database compaction remains
+Home Assistant's responsibility.
 
 ## Logging and diagnostics
 
@@ -98,9 +104,9 @@ integration's **Download diagnostics** action includes an excerpt of the
 most recent 20 events. Disable the dedicated file with the controller's
 **Audit logging** switch; events then use the regular HA log.
 
-Audit events include `simulated`, `request_pending`,
-`request_submitted`, `request_failed`, `blocked`, and
-`skipped_stale_targets`. The latter two describe technical errors or a
+Audit events include `simulated`, `request_pending`, `request_submitted`,
+`request_completed`, `request_failed`, `request_indeterminate`,
+`run_completed`, `run_partial`, `blocked`, and `skipped_stale_targets`. The latter two describe technical errors or a
 stale batch, not a missing consent or approval. An unwritable audit file
 is logged as an error but does not override Simulation mode OFF.
 
@@ -135,3 +141,27 @@ testing before enabling destructive mode.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Large histories and verified batch processing (0.1.0b6)
+
+Large jobs (for example 851 labeled entities) are split into batches of up to
+50 entity IDs. Each batch is processed completely on the Recorder worker
+before the next batch is queued. Recorder's own purging may require multiple
+passes, each of which is requeued internally before a successful completion
+is reported to LessRecords. This avoids flooding Recorder's queue with
+18 independent long-running jobs.
+
+With boundary preservation enabled, source-state lookup uses bulk metadata
+queries rather than a separate source + duplication query for every entity;
+anchors are inserted only once even if Recorder needs multiple purge passes.
+Completion and worker failures are reflected in the audit. On worker
+failure, the remaining batches are still attempted; when a worker never
+reports completion within two hours, the run is labeled indeterminate and
+remaining batches are not submitted. A queued task can continue after that
+timeout. The status sensors retain the last *submitted* request time, not
+last completed request time.
+
+**CI tests and worker acknowledgements still do not prove an actual row
+count** or guarantee that SQLite disk space shrinks. For a database that
+has been heavily purged, use a read-only history check and a verified backup;
+repacking/vacuuming is a separate Recorder responsibility.

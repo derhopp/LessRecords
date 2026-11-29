@@ -15,7 +15,7 @@ from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.storage import Store
 
 from .audit import append_audit
-from .boundary import queue_boundary_purge
+from .boundary import queue_verified_purge
 from .const import (
     AUDIT_FILENAME,
     BATCH_SIZE,
@@ -199,6 +199,10 @@ class LessRecordsManager:
                 await self._persist()
                 return
 
+            submitted_batches = 0
+            completed_batches = 0
+            failed_batches = 0
+            simulated_batches = 0
             for days, entities in plan.by_retention.items():
                 # Batch by *actual* policy behavior, including boundary setting.
                 groups: dict[tuple[bool, bool], list[tuple[str, list[str]]]] = {}
@@ -247,6 +251,7 @@ class LessRecordsManager:
                                         keep_days=days,
                                         reason="Simulation switched on during run",
                                     )
+                                    simulated_batches += 1
                                     continue
                                 for entity_id, matches in batch_items:
                                     if (
@@ -254,9 +259,13 @@ class LessRecordsManager:
                                         or self._matching_label_ids(
                                             entity_id, current_policies
                                         ) != set(matches)
+                                        or any(
+                                            boundary_enabled(current_settings, label)
+                                            for label in matches
+                                        ) != preserve
                                     ):
                                         raise PolicyError(
-                                            "Target label assignment changed during run"
+                                            "Target policy changed during run"
                                         )
                             except (KeyError, PolicyError, TypeError) as err:
                                 _LOGGER.warning(
@@ -269,6 +278,7 @@ class LessRecordsManager:
                                     entities=batch,
                                     keep_days=days,
                                 )
+                                failed_batches += 1
                                 continue
 
                         context = {
@@ -290,37 +300,88 @@ class LessRecordsManager:
                                 "proceed as explicitly configured by the user"
                             )
                         if simulation:
+                            simulated_batches += 1
                             continue
 
+                        # Queue exactly ONE batch. The returned Future is
+                        # resolved only after the Recorder thread finishes all
+                        # purge passes (or reports an internal failure).
                         try:
-                            if preserve:
-                                # Recorder-internal queue task ensures that
-                                # historic anchor insertion and entity purge
-                                # are serialized on the Recorder worker.
-                                recorder = check_recorder(self.hass, policies)
-                                queue_boundary_purge(recorder, batch, days)
-                            else:
-                                await self.hass.services.async_call(
-                                    "recorder",
-                                    "purge_entities",
-                                    {"entity_id": batch, "keep_days": days},
-                                    blocking=True,
-                                )
-                        except Exception:
-                            _LOGGER.exception("LessRecords Recorder submission failed")
+                            recorder = check_recorder(self.hass, policies)
+                            outcome_future = queue_verified_purge(
+                                recorder, batch, days, preserve
+                            )
+                            submitted_batches += 1
+                            for label in affected_labels:
+                                self.status.setdefault(label, {})[
+                                    "last_purge_run"
+                                ] = datetime.now(timezone.utc).isoformat()
                             try:
-                                await self._audit("request_failed", **context)
+                                await self._audit("request_submitted", **context)
                             except OSError:
-                                _LOGGER.exception("Unable to write failure audit")
+                                _LOGGER.exception(
+                                    "Recorder batch queued; post-audit failed"
+                                )
+
+                            # Shield keeps the worker Future valid if the
+                            # watchdog times out. Do not enqueue further
+                            # batches after an indeterminate timeout.
+                            result = await asyncio.wait_for(
+                                asyncio.shield(
+                                    asyncio.wrap_future(outcome_future)
+                                ),
+                                timeout=7200,
+                            )
+                        except TimeoutError:
+                            _LOGGER.error(
+                                "LessRecords Recorder batch outcome unknown "
+                                "after 7200 seconds: %s", batch
+                            )
+                            try:
+                                await self._audit(
+                                    "request_indeterminate",
+                                    **context,
+                                    reason="Recorder worker did not report completion",
+                                )
+                            except OSError:
+                                _LOGGER.exception("Audit after timeout failed")
                             await self._persist()
                             return
-
-                        for label in affected_labels:
-                            self.status.setdefault(label, {})["last_purge_run"] = (
-                                datetime.now(timezone.utc).isoformat()
+                        except Exception as err:
+                            failed_batches += 1
+                            _LOGGER.exception(
+                                "LessRecords Recorder batch failed (%s targets)",
+                                len(batch),
                             )
+                            try:
+                                await self._audit(
+                                    "request_failed", **context,
+                                    reason=str(err),
+                                )
+                            except OSError:
+                                _LOGGER.exception("Audit of worker failure failed")
+                            continue
+
+                        completed_batches += 1
                         try:
-                            await self._audit("request_submitted", **context)
+                            await self._audit(
+                                "request_completed",
+                                **context,
+                                recorder_passes=result.passes,
+                                boundary_anchors_created=result.anchors_created,
+                                note="Recorder worker finished the batch; not a row count",
+                            )
                         except OSError:
-                            _LOGGER.exception("Recorder job queued but post-audit failed")
+                            _LOGGER.exception("Audit of completed batch failed")
+
+            try:
+                await self._audit(
+                    "run_partial" if failed_batches else "run_completed",
+                    submitted_batches=submitted_batches,
+                    completed_batches=completed_batches,
+                    failed_batches=failed_batches,
+                    simulated_batches=simulated_batches,
+                )
+            except OSError:
+                _LOGGER.exception("Could not audit run summary")
             await self._persist()

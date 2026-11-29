@@ -1,86 +1,114 @@
-"""Recorder-thread-only SQLite retention-boundary preservation.
+"""SQLite Recorder-thread jobs with verified per-batch completion.
 
-This is a deliberate use of Home Assistant's internal Recorder task API.
-It must not be used on unsupported Recorder implementations. The task
-inserts historical anchor rows and runs the matching purge on the *same*
-Recorder worker, never mutating Home Assistant's live state machine.
+Unlike Home Assistant's fire-and-forget purge_entities service, LessRecords'
+task resolves a thread-safe Future only *after* Recorder reports that all
+rows for the batch were processed. A partial purge is rescheduled on the
+Recorder queue; the next LessRecords batch is not enqueued until completion.
+No SQL is ever executed on the Home Assistant event loop.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from concurrent.futures import Future
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import logging
 
 from sqlalchemy import select
 
+from homeassistant.components.recorder import purge
 from homeassistant.components.recorder.db_schema import States, StatesMeta
-from homeassistant.components.recorder.tasks import PurgeEntitiesTask, RecorderTask
+from homeassistant.components.recorder.tasks import RecorderTask
 from homeassistant.helpers.recorder import session_scope
 
 _LOGGER = logging.getLogger(__name__)
 
-# The anchor is strictly newer than Recorder's purge cutoff. This margin
-# must exceed time between queue submission and task processing.
 BOUNDARY_MARGIN = timedelta(seconds=30)
 MAX_ANCHOR_ENTITIES = 100
+# A hard bound avoids rescheduling a permanently non-progressing task forever.
+# In normal Recorder processing each pass removes up to instance.max_bind_vars
+# historical rows. The number of passes is a *diagnostic*, not a row count.
+MAX_PURGE_PASSES = 100_000
 
 
 class BoundaryError(RuntimeError):
-    """A Recorder boundary operation cannot be performed safely."""
+    """A safe Recorder batch cannot be completed."""
+
+
+@dataclass(frozen=True, slots=True)
+class PurgeOutcome:
+    """Recorder-worker confirmed that it has finished its purge batch."""
+
+    passes: int
+    anchors_created: int
 
 
 def create_boundary_states(
-    session,
-    entity_ids: tuple[str, ...],
-    purge_before: datetime,
+    session, entity_ids: tuple[str, ...], purge_before: datetime
 ) -> int:
-    """Copy last discarded state to retention boundary with isolated references.
+    """Create missing historical anchors in three bulk SQL queries.
 
-    All writes are within Recorder's own SQLAlchemy session and recorder thread.
-    Never rewrite last_changed/live state, statistics, or another state row.
+    The correlated scalar subquery selects the newest discarded state using
+    Recorder's metadata/time index, rather than issuing two separate queries
+    per entity. This avoids hundreds of round trips on 800+ entity policies.
+    All operations run in Recorder's worker transaction.
     """
     if not 0 < len(entity_ids) <= MAX_ANCHOR_ENTITIES:
         raise BoundaryError("Invalid number of state preservation targets")
     if purge_before.tzinfo is None:
         raise BoundaryError("A timezone-aware cutoff is required")
+
     cutoff = purge_before.timestamp()
     anchor_time = (purge_before + BOUNDARY_MARGIN).timestamp()
-    inserted = 0
-    for entity_id in entity_ids:
-        metadata_id = session.scalar(
-            select(StatesMeta.metadata_id).where(StatesMeta.entity_id == entity_id)
+
+    # Find the newest discarded state ID per requested metadata row. SQLite's
+    # correlated ORDER BY / LIMIT 1 query can use the Recorder index; an
+    # unbounded window sort over millions of historical rows is avoided.
+    newest_state_id = (
+        select(States.state_id)
+        .where(
+            States.metadata_id == StatesMeta.metadata_id,
+            States.last_updated_ts < cutoff,
         )
-        if metadata_id is None:
-            continue
-        # Exactly one historical source, the newest row to be deleted.
-        source = session.scalar(
-            select(States)
+        .order_by(States.last_updated_ts.desc(), States.state_id.desc())
+        .limit(1)
+        .correlate(StatesMeta)
+        .scalar_subquery()
+    )
+    selected_ids = (
+        select(newest_state_id)
+        .select_from(StatesMeta)
+        .where(StatesMeta.entity_id.in_(entity_ids))
+    )
+    sources = session.scalars(
+        select(States).where(States.state_id.in_(selected_ids))
+    ).all()
+    if not sources:
+        return 0
+
+    metadata_ids = [state.metadata_id for state in sources]
+    with_boundary_state = set(
+        session.scalars(
+            select(States.metadata_id)
             .where(
-                States.metadata_id == metadata_id,
-                States.last_updated_ts < cutoff,
-            )
-            .order_by(States.last_updated_ts.desc(), States.state_id.desc())
-            .limit(1)
-        )
-        if source is None or source.state in (None, "unknown", "unavailable"):
-            continue
-        # Avoid manufacturing duplicates if Recorder already has a state
-        # at the boundary (including an anchor from an earlier retry).
-        existing = session.scalar(
-            select(States.state_id)
-            .where(
-                States.metadata_id == metadata_id,
+                States.metadata_id.in_(metadata_ids),
                 States.last_updated_ts >= cutoff,
                 States.last_updated_ts <= anchor_time,
             )
-            .limit(1)
-        )
-        if existing is not None:
+            .distinct()
+        ).all()
+    )
+
+    inserted = 0
+    for source in sources:
+        if (
+            source.metadata_id in with_boundary_state
+            or source.state in (None, "unknown", "unavailable")
+        ):
             continue
         session.add(
             States(
-                metadata_id=metadata_id,
+                metadata_id=source.metadata_id,
                 state=source.state,
                 attributes_id=source.attributes_id,
                 last_changed_ts=anchor_time,
@@ -95,47 +123,77 @@ def create_boundary_states(
 
 
 @dataclass(slots=True)
-class BoundaryPurgeTask(RecorderTask):
-    """First store synthetic anchors, then purge in Recorder's own thread."""
+class VerifiedPurgeTask(RecorderTask):
+    """Complete one batch on Recorder's own thread, including all retries."""
 
     entity_ids: tuple[str, ...]
     purge_before: datetime
+    preserve_boundary: bool
+    done: Future[PurgeOutcome]
+    passes: int = 0
+    anchors_created: int = 0
+    anchors_processed: bool = False
+    _allowed: frozenset[str] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._allowed = frozenset(self.entity_ids)
 
     def run(self, instance) -> None:
-        """Fail closed: never purge when synthetic-state insertion fails."""
-        if not str(getattr(instance, "db_url", "")).startswith("sqlite:///"):
-            _LOGGER.error("Boundary purge refused unsupported Recorder database")
+        """Run one bounded Recorder pass; reschedule until completely purged."""
+        if self.done.done():
             return
         try:
-            with session_scope(session=instance.get_session()) as session:
-                inserted = create_boundary_states(
-                    session, self.entity_ids, self.purge_before
+            if not str(getattr(instance, "db_url", "")).startswith("sqlite:///"):
+                raise BoundaryError("Recorder backend changed; SQLite required")
+            if self.passes >= MAX_PURGE_PASSES:
+                raise BoundaryError(
+                    f"Recorder purge not complete after {self.passes} passes"
                 )
-            _LOGGER.info(
-                "Created %s historical retention-boundary state(s) for %s targets",
-                inserted,
-                len(self.entity_ids),
-            )
-        except Exception:
+            if self.preserve_boundary and not self.anchors_processed:
+                # Any exception aborts this batch without calling purge.
+                with session_scope(session=instance.get_session()) as session:
+                    self.anchors_created = create_boundary_states(
+                        session, self.entity_ids, self.purge_before
+                    )
+                self.anchors_processed = True
+            self.passes += 1
+            if purge.purge_entity_data(
+                instance, self._allowed.__contains__, self.purge_before
+            ):
+                self.done.set_result(
+                    PurgeOutcome(self.passes, self.anchors_created)
+                )
+                return
+            # A False return means Recorder deliberately processed only a
+            # chunk; requeue this *same* task rather than reporting success.
+            instance.queue_task(self)
+        except Exception as err:
             _LOGGER.exception(
-                "LessRecords preservation failed: purge NOT executed for this batch"
+                "LessRecords Recorder worker failed batch (%s entities, pass %s)",
+                len(self.entity_ids),
+                self.passes,
             )
-            return
-
-        allowed = frozenset(self.entity_ids)
-        PurgeEntitiesTask(
-            lambda entity_id: entity_id in allowed,
-            self.purge_before,
-        ).run(instance)
+            if not self.done.done():
+                self.done.set_exception(err)
 
 
-def queue_boundary_purge(recorder, entity_ids: list[str], keep_days: int) -> None:
-    """Submit a bounded preservation/purge task through Recorder's own queue."""
-    if not entity_ids or len(entity_ids) > MAX_ANCHOR_ENTITIES:
-        raise BoundaryError("Invalid retention-boundary target count")
+def queue_verified_purge(
+    recorder, entity_ids: list[str], keep_days: int, preserve_boundary: bool
+) -> Future[PurgeOutcome]:
+    """Queue only one batch and return a Future for its actual completion."""
+    if not 0 < len(entity_ids) <= MAX_ANCHOR_ENTITIES:
+        raise BoundaryError("Invalid purge batch size")
+    if len(set(entity_ids)) != len(entity_ids):
+        raise BoundaryError("Duplicate entity IDs in Recorder purge batch")
     if type(keep_days) is not int or keep_days < 1:
-        raise BoundaryError("Invalid retention for boundary task")
+        raise BoundaryError("Invalid retention days for Recorder task")
     if not str(getattr(recorder, "db_url", "")).startswith("sqlite:///"):
-        raise BoundaryError("Only SQLite Recorder supports boundary preservation")
+        raise BoundaryError("Only SQLite Recorder is supported")
+
     cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
-    recorder.queue_task(BoundaryPurgeTask(tuple(entity_ids), cutoff))
+    done: Future[PurgeOutcome] = Future()
+    task = VerifiedPurgeTask(
+        tuple(entity_ids), cutoff, preserve_boundary, done
+    )
+    recorder.queue_task(task)
+    return done

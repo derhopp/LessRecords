@@ -39,3 +39,20 @@
 
 Passing automated CI is mandatory for a beta but does not prove that the
 integration has passed all manual Recorder end-to-end testing.
+
+## High-cardinality Recorder regression cases (0.1.0b6)
+
+- [ ] 851 entities in 50-entity batches results in 18 sequential submissions;
+  at most one worker Future remains pending at any time.
+- [ ] Recorder `purge_entity_data` returns False twice and then True: the
+  worker requeues itself and resolves its Future only on the third pass.
+- [ ] Exceptions in the Recorder thread are forwarded as failed batch outcomes;
+  no success or row deletion is claimed.
+- [ ] An individual failed batch is logged without suppressing subsequent
+  eligible batches; the run summary marks partial success.
+- [ ] A hung task is reported as indeterminate; stop queuing new work.
+- [ ] For 50 sparse entities, boundary lookups use O(1) SQL roundtrips,
+  insert anchors once, and never write from the event loop.
+- [ ] Manual test on a disposable full Home Assistant SQLite Recorder database:
+  verify actual deletion of pre-cutoff states, idempotency, sparse boundary
+  rows, queue fairness, restart recovery, and 800+ entity performance.

@@ -1,10 +1,13 @@
-"""Only per-device Simulation mode controls whether history is purged."""
+"""Per-device simulation, sequential verified batches and worker outcomes."""
 
+from concurrent.futures import Future
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from custom_components.less_records.boundary import PurgeOutcome
 from custom_components.less_records.manager import LessRecordsManager, normalize_run_time
 from custom_components.less_records.policy import PolicyError, PurgePlan
 
@@ -34,116 +37,219 @@ def make_manager(simulation: bool = True):
     return manager, hass
 
 
+def complete(*, passes: int = 2, anchors: int = 0):
+    future: Future[PurgeOutcome] = Future()
+    future.set_result(PurgeOutcome(passes, anchors))
+    return future
+
+
 PLAN = PurgePlan({7: ("sensor.one", "sensor.two")}, "hash-a")
 CHANGED = PurgePlan({7: ("sensor.one", "sensor.three")}, "hash-b")
 
 
 @pytest.mark.asyncio
-async def test_simulation_never_calls_recorder():
-    manager, hass = make_manager(True)
-    with patch("custom_components.less_records.manager.preflight", return_value=PLAN):
+async def test_simulation_never_queues_recorder():
+    manager, _ = make_manager(True)
+    with (
+        patch("custom_components.less_records.manager.preflight", return_value=PLAN),
+        patch("custom_components.less_records.manager.queue_verified_purge") as queued,
+    ):
         await manager.async_run()
-    hass.services.async_call.assert_not_awaited()
-    assert any(c.args[0] == "simulated" for c in manager._audit.await_args_list)
+    queued.assert_not_called()
+    actions = [c.args[0] for c in manager._audit.await_args_list]
+    assert "simulated" in actions
+    assert "run_completed" in actions
 
 
 @pytest.mark.asyncio
-async def test_live_without_approval_submits_recorder_request():
+async def test_live_batch_waits_for_worker_and_logs_actual_completion():
     manager, hass = make_manager(False)
-    with patch("custom_components.less_records.manager.preflight", return_value=PLAN):
+    with (
+        patch("custom_components.less_records.manager.preflight", return_value=PLAN),
+        patch("custom_components.less_records.manager.check_recorder") as recorder,
+        patch(
+            "custom_components.less_records.manager.queue_verified_purge",
+            return_value=complete(passes=3, anchors=1),
+        ) as queued,
+    ):
         await manager.async_run()
-    hass.services.async_call.assert_awaited_once_with(
-        "recorder",
-        "purge_entities",
-        {"entity_id": ["sensor.one", "sensor.two"], "keep_days": 7},
-        blocking=True,
+    queued.assert_called_once_with(
+        recorder.return_value, ["sensor.one", "sensor.two"], 7, False
     )
     actions = [c.args[0] for c in manager._audit.await_args_list]
-    assert "request_pending" in actions
-    assert "request_submitted" in actions
+    assert actions.index("request_submitted") < actions.index("request_completed")
+    assert "run_completed" in actions
+    completed = next(c for c in manager._audit.await_args_list if c.args[0] == "request_completed")
+    assert completed.kwargs["recorder_passes"] == 3
+    assert completed.kwargs["boundary_anchors_created"] == 1
+    assert manager.status["a"]["last_purge_run"]
+    hass.services.async_call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_large_851_entity_run_has_at_most_one_outstanding_batch():
+    manager, _ = make_manager(False)
+    plan = PurgePlan(
+        {7: tuple(f"sensor.entity_{i}" for i in range(851))}, "many"
+    )
+    outstanding: list[Future[PurgeOutcome]] = []
+    calls: list[list[str]] = []
+
+    def queue(_recorder, batch, days, preserve):
+        # The previous worker task MUST report completion before enqueue.
+        assert not outstanding or outstanding[-1].done()
+        assert days == 7 and not preserve
+        assert 0 < len(batch) <= 100
+        calls.append(batch)
+        task = Future()
+        outstanding.append(task)
+        asyncio.get_running_loop().call_soon(
+            task.set_result, PurgeOutcome(2, 0)
+        )
+        return task
+
+    with (
+        patch("custom_components.less_records.manager.preflight", return_value=plan),
+        patch("custom_components.less_records.manager.check_recorder"),
+        patch("custom_components.less_records.manager.queue_verified_purge", side_effect=queue),
+    ):
+        await manager.async_run()
+    assert len(calls) == 18
+    assert len({entity for batch in calls for entity in batch}) == 851
+    assert sum(map(len, calls)) == 851
+    actions = [c.args[0] for c in manager._audit.await_args_list]
+    assert actions.count("request_completed") == 18
+    assert actions.count("request_submitted") == 18
+    assert "run_partial" not in actions
+    summary = manager._audit.await_args_list[-1]
+    assert summary.args == ("run_completed",)
+    assert summary.kwargs["completed_batches"] == 18
+
+
+@pytest.mark.asyncio
+async def test_worker_failure_is_reported_and_other_batches_continue():
+    manager, _ = make_manager(False)
+    plan = PurgePlan(
+        {7: tuple(f"sensor.entity_{i}" for i in range(101))}, "several"
+    )
+    outcomes: list[Future[PurgeOutcome]] = [complete(), Future(), complete()]
+    outcomes[1].set_exception(RuntimeError("SQLite I/O failed"))
+    with (
+        patch("custom_components.less_records.manager.preflight", return_value=plan),
+        patch("custom_components.less_records.manager.check_recorder"),
+        patch("custom_components.less_records.manager.queue_verified_purge", side_effect=outcomes),
+    ):
+        await manager.async_run()
+    actions = [c.args[0] for c in manager._audit.await_args_list]
+    assert actions.count("request_submitted") == 3
+    assert actions.count("request_completed") == 2
+    assert actions.count("request_failed") == 1
+    assert actions[-1] == "run_partial"
 
 
 @pytest.mark.asyncio
 async def test_unwritable_audit_does_not_override_simulation_off():
-    manager, hass = make_manager(False)
-    manager._audit.side_effect = OSError("unwritable audit")
-    with patch("custom_components.less_records.manager.preflight", return_value=PLAN):
+    manager, _ = make_manager(False)
+    manager._audit.side_effect = OSError("audit unavailable")
+    with (
+        patch("custom_components.less_records.manager.preflight", return_value=PLAN),
+        patch("custom_components.less_records.manager.check_recorder"),
+        patch(
+            "custom_components.less_records.manager.queue_verified_purge",
+            return_value=complete(),
+        ) as queued,
+    ):
         await manager.async_run()
-    hass.services.async_call.assert_awaited_once()
+    queued.assert_called_once()
 
 
 @pytest.mark.asyncio
 async def test_relabeling_during_run_skips_stale_targets():
-    manager, hass = make_manager(False)
-    with patch(
-        "custom_components.less_records.manager.preflight",
-        side_effect=[PLAN, CHANGED],
+    manager, _ = make_manager(False)
+    with (
+        patch(
+            "custom_components.less_records.manager.preflight",
+            side_effect=[PLAN, CHANGED],
+        ),
+        patch("custom_components.less_records.manager.queue_verified_purge") as queued,
     ):
         await manager.async_run()
-    hass.services.async_call.assert_not_awaited()
-    assert any(
-        c.args[0] == "skipped_stale_targets" for c in manager._audit.await_args_list
-    )
+    queued.assert_not_called()
+    actions = [c.args[0] for c in manager._audit.await_args_list]
+    assert "skipped_stale_targets" in actions
+    assert "run_partial" in actions
 
 
 @pytest.mark.asyncio
-async def test_recording_failure_not_reported_as_success():
-    manager, hass = make_manager(False)
-    hass.services.async_call.side_effect = RuntimeError("recorder error")
-    with patch("custom_components.less_records.manager.preflight", return_value=PLAN):
+async def test_queue_failure_not_reported_as_success():
+    manager, _ = make_manager(False)
+    with (
+        patch("custom_components.less_records.manager.preflight", return_value=PLAN),
+        patch("custom_components.less_records.manager.check_recorder"),
+        patch(
+            "custom_components.less_records.manager.queue_verified_purge",
+            side_effect=RuntimeError("queue unavailable"),
+        ),
+    ):
         await manager.async_run()
     actions = [c.args[0] for c in manager._audit.await_args_list]
     assert "request_failed" in actions
-    assert "request_submitted" not in actions
+    assert "request_completed" not in actions
 
 
 @pytest.mark.asyncio
 async def test_overlapping_simulated_label_protects_shared_entity():
-    manager, hass = make_manager(False)
+    manager, _ = make_manager(False)
     manager.entry.data["policies"] = {"a": 7, "b": 365}
     manager.entry.data["label_simulations"] = {"a": True, "b": False}
     manager._matching_label_ids.return_value = {"a", "b"}
-    plan = PurgePlan({365: ("sensor.one",)}, "any-fingerprint")
-    with patch("custom_components.less_records.manager.preflight", return_value=plan):
+    plan = PurgePlan({365: ("sensor.one",)}, "overlap")
+    with (
+        patch("custom_components.less_records.manager.preflight", return_value=plan),
+        patch("custom_components.less_records.manager.queue_verified_purge") as queued,
+    ):
         await manager.async_run()
-    hass.services.async_call.assert_not_awaited()
+    queued.assert_not_called()
     assert any(c.args[0] == "simulated" for c in manager._audit.await_args_list)
 
 
 @pytest.mark.asyncio
-async def test_each_label_has_independent_simulation_without_approval():
-    manager, hass = make_manager(False)
+async def test_each_label_has_independent_simulation():
+    manager, _ = make_manager(False)
     manager.entry.data["policies"] = {"a": 7, "b": 90}
     manager.entry.data["label_simulations"] = {"a": False, "b": True}
     manager._matching_label_ids.side_effect = (
         lambda entity_id, policies: {"a"} if entity_id == "sensor.one" else {"b"}
     )
-    plan = PurgePlan({7: ("sensor.one",), 90: ("sensor.two",)}, "any")
-    with patch("custom_components.less_records.manager.preflight", return_value=plan):
+    plan = PurgePlan({7: ("sensor.one",), 90: ("sensor.two",)}, "mixed")
+    with (
+        patch("custom_components.less_records.manager.preflight", return_value=plan),
+        patch("custom_components.less_records.manager.check_recorder"),
+        patch(
+            "custom_components.less_records.manager.queue_verified_purge",
+            return_value=complete(),
+        ) as queued,
+    ):
         await manager.async_run()
-    hass.services.async_call.assert_awaited_once_with(
-        "recorder", "purge_entities",
-        {"entity_id": ["sensor.one"], "keep_days": 7},
-        blocking=True,
-    )
-    actions = [c.args[0] for c in manager._audit.await_args_list]
-    assert "simulated" in actions
-    assert "request_submitted" in actions
+    queued.assert_called_once()
+    assert any(c.args[0] == "simulated" for c in manager._audit.await_args_list)
 
 
 @pytest.mark.asyncio
-async def test_boundary_uses_recorder_queue_when_live():
-    manager, hass = make_manager(False)
+async def test_boundary_preservation_is_carried_to_recorder_worker():
+    manager, _ = make_manager(False)
     manager.entry.data["label_boundaries"] = {"a": True}
     with (
         patch("custom_components.less_records.manager.preflight", return_value=PLAN),
         patch("custom_components.less_records.manager.check_recorder") as recorder,
-        patch("custom_components.less_records.manager.queue_boundary_purge") as queued,
+        patch(
+            "custom_components.less_records.manager.queue_verified_purge",
+            return_value=complete(anchors=2),
+        ) as queued,
     ):
         await manager.async_run()
-    hass.services.async_call.assert_not_awaited()
     queued.assert_called_once_with(
-        recorder.return_value, ["sensor.one", "sensor.two"], 7
+        recorder.return_value, ["sensor.one", "sensor.two"], 7, True
     )
 
 

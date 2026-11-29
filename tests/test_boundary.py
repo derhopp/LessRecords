@@ -122,3 +122,136 @@ def test_no_anchor_without_pre_cutoff_state(db):
             db, ("sensor.sparse",), datetime.now(timezone.utc)
         ) == 0
     )
+
+
+def test_bulk_boundary_queries_are_constant_per_batch(db):
+    """50 entity targets do not generate 100+ roundtrips."""
+    from sqlalchemy import event
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+    for i in range(4, 54):
+        db.add(StatesMeta(metadata_id=i, entity_id=f"sensor.device_{i}"))
+    db.commit()
+    for i in range(4, 54):
+        seed(db, i, str(i), cutoff.timestamp() - 300)
+    queries = []
+    bind = db.get_bind()
+
+    def before_cursor_execute(conn, cursor, statement, params, context, many):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append(statement)
+
+    event.listen(bind, "before_cursor_execute", before_cursor_execute)
+    try:
+        inserted = boundary.create_boundary_states(
+            db, tuple(f"sensor.device_{i}" for i in range(4, 54)), cutoff
+        )
+    finally:
+        event.remove(bind, "before_cursor_execute", before_cursor_execute)
+
+    assert inserted == 50
+    assert len(queries) <= 3
+
+
+def test_worker_future_resolves_only_after_all_recorder_passes():
+    """Home Assistant purge_entity_data returns False until fully drained."""
+    from collections import deque
+    from unittest.mock import patch
+
+    queued = deque()
+    instance = type("Recorder", (), {})()
+    instance.db_url = "sqlite:///test.db"
+    instance.queue_task = queued.append
+    result = boundary.queue_verified_purge(
+        instance, ["sensor.one", "sensor.two"], 30, False
+    )
+    assert len(queued) == 1
+    with patch.object(
+        boundary.purge, "purge_entity_data", side_effect=[False, False, True]
+    ) as purge_fn:
+        first = queued.popleft()
+        first.run(instance)
+        assert not result.done()
+        assert len(queued) == 1
+        second = queued.popleft()
+        assert second is first
+        second.run(instance)
+        assert not result.done()
+        third = queued.popleft()
+        assert third is first
+        third.run(instance)
+        assert result.result().passes == 3
+        assert result.result().anchors_created == 0
+        assert not queued
+        assert purge_fn.call_count == 3
+
+
+def test_worker_error_is_delivered_to_manager_future():
+    from collections import deque
+    from unittest.mock import patch
+
+    queued = deque()
+    instance = type("Recorder", (), {})()
+    instance.db_url = "sqlite:///test.db"
+    instance.queue_task = queued.append
+    result = boundary.queue_verified_purge(instance, ["sensor.one"], 30, False)
+    with patch.object(
+        boundary.purge, "purge_entity_data",
+        side_effect=RuntimeError("SQLite database is locked"),
+    ):
+        queued.popleft().run(instance)
+    with pytest.raises(RuntimeError, match="locked"):
+        result.result()
+    assert not queued
+
+
+def test_boundary_insert_failure_aborts_purge_and_reports_to_future():
+    from collections import deque
+    from unittest.mock import MagicMock, patch
+
+    queued = deque()
+    instance = type("Recorder", (), {})()
+    instance.db_url = "sqlite:///test.db"
+    instance.queue_task = queued.append
+    instance.get_session = MagicMock()
+    future = boundary.queue_verified_purge(instance, ["sensor.one"], 30, True)
+    with (
+        patch.object(boundary, "session_scope") as session,
+        patch.object(
+            boundary, "create_boundary_states",
+            side_effect=RuntimeError("anchor insert failed"),
+        ),
+        patch.object(boundary.purge, "purge_entity_data") as purge_fn,
+    ):
+        session.return_value.__enter__.return_value = MagicMock()
+        queued.popleft().run(instance)
+    with pytest.raises(RuntimeError, match="anchor insert failed"):
+        future.result()
+    purge_fn.assert_not_called()
+
+
+def test_boundary_insert_runs_only_once_although_recorder_requeues():
+    from collections import deque
+    from unittest.mock import MagicMock, patch
+
+    queued = deque()
+    instance = type("Recorder", (), {})()
+    instance.db_url = "sqlite:///test.db"
+    instance.queue_task = queued.append
+    instance.get_session = MagicMock()
+    result = boundary.queue_verified_purge(instance, ["sensor.one"], 30, True)
+    with (
+        patch.object(boundary, "session_scope") as session,
+        patch.object(
+            boundary, "create_boundary_states", return_value=1
+        ) as insert,
+        patch.object(
+            boundary.purge, "purge_entity_data", side_effect=[False, True]
+        ),
+    ):
+        session.return_value.__enter__.return_value = MagicMock()
+        queued.popleft().run(instance)
+        assert not result.done()
+        queued.popleft().run(instance)
+    assert result.result() == boundary.PurgeOutcome(2, 1)
+    insert.assert_called_once()
