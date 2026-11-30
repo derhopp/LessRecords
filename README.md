@@ -102,7 +102,7 @@ Pressing **Purge Now** runs only the selected label, without triggering unrelate
 | **Working** | The label is being evaluated, simulated or processed by the Recorder worker. |
 | **Error** | Validation, a failed/skipped batch, timeout or interrupted run was detected. |
 
-The status entity also exposes **last error**, **run source** (`manual` / `scheduled`), and **last completion**. After a restart, a persisted unfinished `Working` state becomes `Error`.
+The status entity also exposes **last error**, **run source** (`manual` / `scheduled`), **last completion**, **last progress**, **completed batch count**, and **current batch wait duration**. After a restart, a persisted unfinished `Working` state becomes `Error`.
 
 `Idle` does **not** prove a specific number of SQLite rows were deleted.
 
@@ -124,8 +124,9 @@ It is limited to **5 MiB** per file with **four backups**. The integration's **D
 | `request_pending` | About to queue a live batch. |
 | `request_submitted` | Queued with Recorder; **not yet completed**. |
 | `request_completed` | Recorder reported that the batch processing completed. |
+| `request_waiting` | Recorder is still processing the current batch; reports elapsed seconds every five minutes. |
 | `request_failed` | A queue/worker operation failed. |
-| `request_indeterminate` | Worker result unavailable after two hours; the task may continue. |
+| `request_indeterminate` | Recorder worker ended without a confirmed result, e.g. due to a stopped recorder. |
 | `run_completed` | Run finished without detected batch failures. |
 | `run_partial` | Some batches failed or were skipped. |
 | `blocked` / `skipped_stale_targets` | Technical incompatibility or a changed/invalid target. |
@@ -136,11 +137,11 @@ A `request_completed` event does not report the **number of deleted rows** or gu
 
 **History was not deleted:** Check **Simulation mode** first. Then inspect **Purge Status → last error**, the audit log and Recorder errors. Confirm that labels are assigned directly to the intended entities, Recorder uses SQLite, global `auto_purge` is enabled and `purge_keep_days` covers the longest label retention.
 
-**`request_submitted` appears but the purge seems incomplete:** Look for `request_completed`, `request_failed`, `request_indeterminate` and `run_partial`. Recorder may need several processing passes. Do not rely on database file size to verify row deletion; check historical data against a backed-up test instance.
+**`request_submitted` appears but the purge seems incomplete:** Look for `request_completed`, `request_failed`, `request_indeterminate` and `run_partial`. Recorder may need several processing passes. On large SQLite histories, one batch can take longer than two hours. LessRecords keeps the purge in **Working**, logs periodic `request_waiting` events, and waits for Recorder's real completion instead of abandoning the remaining batches at a fixed two-hour deadline. Do not rely on database file size to verify row deletion; check historical data against a backed-up test instance.
 
 **Purge Now or Purge Status is missing:** Confirm that your installed HACS tag contains those features and restart Home Assistant after upgrading. The `main` branch may be ahead of the published pre-release.
 
-**Another purge is already working:** A concurrent manual run is rejected to avoid overlapping Recorder work. A timed-out Recorder task may still be running even when LessRecords reports an error.
+**Another purge is already working:** A concurrent manual run is rejected to avoid overlapping Recorder work. A slow Recorder batch remains **Working** until it reports completion or an actual failure. Other manual purges will not be queued simultaneously.
 
 ## Experimental: preserve historical boundary state
 

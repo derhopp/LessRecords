@@ -103,6 +103,11 @@ class PurgePolicySensor(LabelPolicyEntity, SensorEntity):
                 "last_error": details.get("last_error"),
                 "run_source": details.get("run_source"),
                 "last_completed": details.get("last_completed"),
+                "last_progress": details.get("last_progress"),
+                "completed_batches": details.get("completed_batches", 0),
+                "current_batch_wait_seconds": details.get(
+                    "current_batch_wait_seconds"
+                ),
             }
         if self.key == "matching_devices":
             entities, devices = targets_for_policy(self.hass, self.label_id)

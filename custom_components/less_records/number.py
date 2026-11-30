@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.components.number import NumberEntity, NumberEntityDescription, NumberMode
 
 from .const import CONF_POLICIES, MAX_KEEP_DAYS
 from .entity import LabelPolicyEntity
@@ -28,6 +28,17 @@ class RetentionDays(LabelPolicyEntity, NumberEntity):
 
     def __init__(self, manager, label_id: str) -> None:
         super().__init__(manager, label_id, "retention_days", "Retention days")
+        self.entity_description = NumberEntityDescription(
+            key="retention_days",
+            name="Retention days",
+            translation_key="retention_days",
+            has_entity_name=True,
+            native_min_value=1,
+            native_max_value=MAX_KEEP_DAYS,
+            native_step=1,
+            mode=NumberMode.BOX,
+            entity_registry_enabled_default=True,
+        )
 
     @property
     def native_value(self) -> float:

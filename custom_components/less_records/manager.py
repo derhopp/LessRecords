@@ -6,6 +6,7 @@ import asyncio
 from datetime import date, datetime, time, timezone
 import json
 import logging
+from time import monotonic
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
@@ -231,6 +232,9 @@ class LessRecordsManager:
                 state["purge_status"] = "Working"
                 state["last_error"] = None
                 state["run_source"] = trigger
+                state["completed_batches"] = 0
+                state["current_batch_wait_seconds"] = None
+                state["last_progress"] = started
             # This dispatcher notification makes Working immediately visible.
             await self._persist()
 
@@ -274,6 +278,49 @@ class LessRecordsManager:
             await self._audit(action, **details)
         except OSError:
             _LOGGER.exception("Could not write LessRecords audit event %s", action)
+
+    async def _await_recorder_completion(
+        self,
+        outcome_future: Any,
+        recorder: Any,
+        context: dict[str, Any],
+        labels: list[str],
+    ) -> Any:
+        """Wait for Recorder to finish, without an arbitrary total-time limit.
+
+        One batch can legitimately take many hours on a large SQLite database.
+        Short timed waits only produce progress notifications; they NEVER
+        abandon an active Recorder task and permit overlapping work.
+        """
+        pending = asyncio.wrap_future(outcome_future)
+        started = monotonic()
+        while True:
+            done, _ = await asyncio.wait({pending}, timeout=300)
+            if done:
+                return pending.result()
+            elapsed = int(monotonic() - started)
+            _LOGGER.info(
+                "LessRecords still waiting on Recorder (%s entities, %ss)",
+                len(context["entities"]),
+                elapsed,
+            )
+            for label in labels:
+                state = self.status.setdefault(label, {})
+                state["current_batch_wait_seconds"] = elapsed
+                state["last_progress"] = datetime.now(timezone.utc).isoformat()
+            await self._safe_audit(
+                "request_waiting",
+                target_label=context["target_label"],
+                labels=labels,
+                keep_days=context["keep_days"],
+                batch_size=len(context["entities"]),
+                elapsed_seconds=elapsed,
+            )
+            if getattr(recorder, "is_running", True) is False:
+                raise RuntimeError(
+                    "Recorder stopped before confirming batch completion; "
+                    "the result is unknown"
+                )
 
     async def _async_execute_batches(
         self,
@@ -419,26 +466,9 @@ class LessRecordsManager:
                         await self._safe_audit(
                             "request_submitted", **context
                         )
-                        result = await asyncio.wait_for(
-                            asyncio.shield(
-                                asyncio.wrap_future(outcome_future)
-                            ),
-                            timeout=7200,
+                        result = await self._await_recorder_completion(
+                            outcome_future, recorder, context, reported_labels
                         )
-                    except TimeoutError:
-                        _LOGGER.error(
-                            "LessRecords Recorder batch outcome unknown "
-                            "after 7200 seconds: %s", batch
-                        )
-                        await self._safe_audit(
-                            "request_indeterminate",
-                            **context,
-                            reason="Recorder worker did not report completion",
-                        )
-                        raise RuntimeError(
-                            "Recorder task exceeded two-hour timeout; "
-                            "outstanding work may still be running"
-                        ) from None
                     except Exception as err:
                         failed_batches += 1
                         _LOGGER.exception(
@@ -453,6 +483,15 @@ class LessRecordsManager:
                         continue
 
                     completed_batches += 1
+                    for label in reported_labels:
+                        state = self.status.setdefault(label, {})
+                        state["completed_batches"] = (
+                            state.get("completed_batches", 0) + 1
+                        )
+                        state["current_batch_wait_seconds"] = None
+                        state["last_progress"] = datetime.now(
+                            timezone.utc
+                        ).isoformat()
                     await self._safe_audit(
                         "request_completed",
                         **context,

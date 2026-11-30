@@ -261,3 +261,69 @@ def test_invalid_daily_time(invalid):
 
 def test_valid_daily_time():
     assert normalize_run_time("06:30") == "06:30:00"
+
+
+@pytest.mark.asyncio
+async def test_long_running_recorder_batch_does_not_fail_at_two_hours():
+    """A slow but live Recorder batch must keep Working, never time out."""
+    manager, _ = make_manager(False)
+    future: Future[PurgeOutcome] = Future()
+    future.set_result(PurgeOutcome(37, 15))
+
+    async def simulated_wait(pending, timeout):
+        assert timeout == 300
+        simulated_wait.calls += 1
+        if simulated_wait.calls == 1:
+            return set(), set(pending)
+        return set(pending), set()
+
+    simulated_wait.calls = 0
+    context = {
+        "entities": ["sensor.one"],
+        "keep_days": 30,
+        "target_label": "a",
+    }
+    with (
+        patch("custom_components.less_records.manager.asyncio.wait",
+              side_effect=simulated_wait),
+        patch("custom_components.less_records.manager.monotonic",
+              side_effect=[1000, 9000]),
+    ):
+        result = await manager._await_recorder_completion(
+            future, SimpleNamespace(is_running=True), context, ["a"]
+        )
+    assert result.passes == 37
+    assert simulated_wait.calls == 2
+    assert manager.status["a"]["current_batch_wait_seconds"] == 8000
+    assert any(
+        c.args == ("request_waiting",)
+        and c.kwargs["elapsed_seconds"] == 8000
+        for c in manager._audit.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_stopped_recorder_fails_only_on_real_unavailability():
+    manager, _ = make_manager(False)
+    pending = Future()
+
+    async def timed_wait(tasks, timeout):
+        return set(), set(tasks)
+
+    with (
+        patch("custom_components.less_records.manager.asyncio.wait",
+              side_effect=timed_wait),
+        patch("custom_components.less_records.manager.monotonic",
+              side_effect=[100, 400]),
+        pytest.raises(RuntimeError, match="Recorder stopped"),
+    ):
+        await manager._await_recorder_completion(
+            pending,
+            SimpleNamespace(is_running=False),
+            {
+                "entities": ["sensor.one"],
+                "keep_days": 30,
+                "target_label": "a",
+            },
+            ["a"],
+        )
